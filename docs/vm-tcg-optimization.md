@@ -1,0 +1,270 @@
+# VM Debian sous QEMU/TCG sur Termux — optimisation
+
+Retour d'expérience : optimisation d'une VM Debian 13 (arm64) tournant sous
+QEMU **TCG** sur un Redmi 12C (Termux, aarch64, 4 Go de RAM, 8 cœurs), avec
+un unique service (`earnapp`) à faire tourner en continu.
+
+Objectifs : **1 Go de RAM maximum**, CPU le plus faible possible, pas de
+surcharge permanente, et un redémarrage quotidien d'EarnApp vers 5 h.
+
+---
+
+## 1. Diagnostic : pourquoi la VM saturait le téléphone
+
+| Symptôme | Cause | Correctif |
+|---|---|---|
+| Charge hôte 18-20 pour 8 cœurs | 6 threads vCPU TCG, dont 4 « hors ligne » qui **continuent de tourner** | `-smp 1` : un seul thread TCG |
+| 2 Go de RAM pour la VM | `RAM_MB=2048` | `RAM_MB=1024` |
+| 450 Mo de RSS pour QEMU | cache TB de 192 Mo **par vCPU** | `tb-size=64` (et 1 vCPU) |
+| Boot qui n'aboutit pas | `/boot/efi` monté par UUID, **timeout 90 s dépassé** sous TCG → mode emergency | `nofail,x-systemd.device-timeout=5min` dans le fstab |
+| zram 2 Go dans une VM de 1 Go | `ZRAM_SIZE_MB=2048` | 384 Mo (limite 256) |
+| `swappiness=100` | `/etc/sysctl.d/99-tcg.conf` (fichier existant) | 10, appliqué en dernier via `/usr/local/lib/sysctl.d` |
+| 251 Mo de caches APT + docs | installation cloud | `apt clean`, `/usr/lib/apt/lists`, `/usr/share/doc` vidés |
+| EarnApp prioritaire | pas de nice/quotas | `Nice=19`, `CPUQuota=50%`, `MemoryMax=300M`, `IOWeight=1` |
+
+## 2. Côté hôte (Termux)
+
+`~/vm/vm.conf` :
+
+```bash
+RAM_MB=1024                       # 1 Go max (demandé)
+TB_SIZE=64                        # cache TCG par vCPU (Mo)
+CPU_MODEL="max,pauth=off,sve=off" # SVE : coûteux à émuler
+ACCEL="tcg,thread=multi,tb-size=64"
+VCPUS=2                           # 2 vCPU : boot fluide (udev-trigger)
+LITTLE_VCPUS=0                    # pas de vCPU « à la demande »
+```
+
+`~/vm/launcher.sh` :
+
+- `-rtc base=utc,clock=host` : l'horloge de l'invité = celle du téléphone
+  (indispensable pour un job à 5 h) ;
+- `nice -n 5 ionice -c2 -n7` devant QEMU : la VM passe derrière les
+  applications du téléphone. **Ne pas descendre plus bas** : à `nice 10` le
+  boot de l'invité était starvelé (timeout systemd) ;
+- `-device virtio-balloon-pci` **sans** `free-page-reporting=on` : cette
+  option fait planter le noyau invité à « Free page reporting enabled » ;
+- format du disque déduit de l'extension (`.raw` / `.qcow2`).
+
+> ⚠️ `-smp` : un vCPU hors ligne dans TCG ne dort pas — son thread continue
+> de consommer du CPU hôte. D'où les 5 threads TCG à 30-60 % chacun.
+>
+> ⚠️ Le hotplug CPU (cpuscale) est **interdit** sous TCG : cpuscale déconnecte
+> CPU1, le noyau le remonte, cpuscale recommence… chaque cycle coûte une
+> minute de CPU et le boot n'aboutit jamais. `BASE_CPUS` doit être **égal**
+> au nombre de vCPU : aucun hotplug, aucune boucle.
+
+## 2 bis. Les deux pièges qui ruinaient le boot
+
+### a) La boucle de hotplug CPU
+
+```
+[  962 s] psci: CPU1 killed          ← cpuscale déconnecte CPU1
+[  979 s] CPU1: Booted secondary…     ← le noyau le remonte
+[  979 s] cpuscale: 2/2 vCPU          ← cpuscale est content
+[ 1098 s] psci: CPU1 killed          ← et ça recommence…
+```
+
+Symptôme perçu : « le boot est bloqué, il faut appuyer sur Entrer dans la
+console ». En réalité la console n'attend rien : le guest brûlait son temps
+en hotplug. Correctif : `BASE_CPUS=2` (= `-smp 2`), le service cpuscale
+sort alors immédiatement (« rien à faire »).
+
+### b) Le balloon `free-page-reporting`
+
+Le noyau invité s'arrêtait sur « Free page reporting enabled » (le pilote
+virtio-balloon avec `free-page-reporting=on` a un bug connu). Correctif :
+retirer l'option côté hôte — l'invité n'a pas besoin du balloon.
+
+### c) Le device `/boot/efi` (mode emergency)
+
+Détallé en §5 : le device ESP apparaît après ~4 min sous TCG, au-delà du
+timeout de 90 s de systemd → `local-fs.target` échoue → mode emergency, et
+comme `root` est verrouillé (cloud-init `disable_root: true`) et que la
+console série est un *fichier*, **aucun shell n'est accessible**.
+
+## 3. Côté invité (Debian)
+
+```bash
+# zram adapté à 1 Go
+ZRAM_ALGO=lz4 / ZRAM_SIZE_MB=384 / ZRAM_LIMIT_MB=256
+
+# swap : le swap ne sert qu'en filet
+vm.swappiness=10            # /usr/local/lib/sysctl.d/99-low-swappiness.conf
+vm.vfs_cache_pressure=50
+
+# journald borné (RAM)
+SystemMaxUse=32M
+
+# timers inutiles désactivés
+systemctl disable --now dpkg-db-backup.timer fstrim.timer
+
+# cpuscale : 1 vCPU de base, boucle à 5 s (pas de fork)
+BASE_CPUS=1 / INTERVAL=5
+
+# noyau (GRUB) : mitigations off + audit off
+GRUB_CMDLINE_LINUX_DEFAULT="maxcpus=2 mitigations=off audit=0"
+```
+
+### EarnApp : limites et priorités
+
+`/etc/systemd/system/earnapp.service.d/limits.conf` :
+
+```ini
+[Service]
+CPUQuota=50%
+MemoryMax=300M
+MemorySwapMax=0
+Nice=19
+CPUWeight=1
+IOWeight=1
+IOSchedulingClass=idle
+RestartSec=30
+```
+
+## 4. Job quotidien 5 h (arrêt + démarrage)
+
+Timer systemd (pas de cron à installer) :
+
+`/etc/systemd/system/earnapp-restart.service`
+```ini
+[Unit]
+Description=Redémarrage quotidien d'EarnApp (arrêt + démarrage)
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/earnapp-restart
+```
+
+`/etc/systemd/system/earnapp-restart.timer`
+```ini
+[Timer]
+OnCalendar=*-*-* 05:00:00
+Persistent=true          # rattrape le job si la VM était éteinte
+AccuracySec=1min
+```
+
+`/usr/local/sbin/earnapp-restart` :
+```sh
+systemctl stop earnapp.service
+sleep 2
+systemctl start earnapp.service
+```
+
+> On passe par `systemctl` et non par `earnapp stop && earnapp start` : le
+> service systemd est déjà le propriétaire du processus, un `earnapp start`
+> parallèle créerait un **doublon** (2 workers, 2× CPU). Le résultat
+> observable est identique : arrêt puis démarrage.
+
+Vérification : `systemctl list-timers earnapp-restart.timer`.
+
+## 5. Le piège de fond : `/boot/efi` en mode emergency
+
+L'ESP est une partition GPT (`vda15`) montée par son UUID dans le fstab :
+
+```
+PARTUUID=2a86046b-16e0-4803-8df5-cb2c24a6c8a0 /boot/efi vfat defaults,umask=077 0 2
+```
+
+Sous TCG, le device apparaît **après** le timeout de 90 s de systemd →
+`local-fs.target` échoue → **mode emergency**, et comme `root` est verrouillé
+(cloud-init `disable_root: true`) et que la console série est un *fichier*,
+**aucun shell n'est accessible** : la VM est inutilisable.
+
+Correctif (appliqué hors ligne, voir §6) :
+
+```
+... /boot/efi vfat defaults,umask=077,nofail,x-systemd.device-timeout=5min 0 2
+```
+
+`nofail` : le boot ne dépend plus de l'ESP (qui ne sert qu'aux mises à jour
+du bootloader).
+
+## 6. Réparer l'invité sans console (procédure hors ligne)
+
+Quand la VM est bloquée en emergency et injoignable par SSH :
+
+```bash
+# 1. arrêt de QEMU
+pkill -f qemu-system            # (attention au motif : ne pas s'auto-tuer)
+
+# 2. sauvegarde de l'image
+cp --sparse=always debian.qcow2 debian.qcow2.bak-$(date +%H%M%S)
+
+# 3. image brute (sparse) pour/work/debian.raw
+qemu-img convert -O raw -S 4k debian.qcow2 work/debian.raw
+
+# 4. extraction de la partition racine (début de partition lu dans la GPT)
+dd if=work/debian.raw of=work/vda1.img bs=512 skip=$FIRST count=$COUNT conv=sparse
+
+# 5. édition du fstab, sans monter le système de fichiers
+printf 'PARTUUID=... /boot/efi vfat defaults,umask=077,nofail,x-systemd.device-timeout=5min 0 2\n' > work/fstab.new
+debugfs -w -R "rm /etc/fstab" work/vda1.img
+debugfs -w -R "write work/fstab.new /etc/fstab" work/vda1.img
+debugfs -R "cat /etc/fstab" work/vda1.img      # vérification
+
+# 6. réinjection
+dd if=work/vda1.img of=work/debian.raw bs=1M seek=$((FIRST/2048)) conv=notrunc,sparse
+
+# 7. QEMU peut démarrer directement sur l'image brute (format=raw)
+```
+
+Outils requis : `e2fsprogs` (debugfs) — `pkg install e2fsprogs`.
+
+## 7. Conflit de ports côté hôte
+
+Le forward `8080:80` de la VM (panel Coolify) entre en conflit avec le panel
+Mindustry (service rudocker) qui occupe le 8080 de l'hôte (proot ne
+namespace pas le réseau).
+
+Solution retenue : la VM est passée sur `8081:80` (`~/vm/vm.conf`,
+`FORWARDS="8000:8000 6001:6001 6002:6002 8081:80 8443:443"`).
+
+## 8. Mesures
+
+| | Avant | Après |
+|---|---|---|
+| RAM VM | 2048 Mo | **1024 Mo** (960 Mo visibles) |
+| RSS de QEMU (hôte) | 450 Mo | ~180 Mo (1 vCPU, tb 64 Mo) |
+| Threads TCG actifs | 6 (dont 4 qui tournaient pour rien) | **1** |
+| zram invité | 2048 Mo | 384 Mo |
+| swappiness | 100 | 10 |
+| Disque invité | 1,1 Go | 810 Mo (caches APT/docs purgés) |
+| **CPU QEMU en régime établi** | 2 cœurs saturés (boucle de hotplug) | **73 % d'un cœur** (fenêtre de 60 s, mesurée depuis l'hôte) |
+| CPU de l'earnapp dans l'invité | ~40 % d'un vCPU | ~40 % d'un vCPU (quota 50 %) |
+| Boot complet | — | 9 à 15 min (TCG), optimisations §10 |
+
+## 9. Pièges rencontrés (Termux + TCG)
+
+- `pgrep -f "proot"` / `pkill -f "qemu-system"` **matchent le shell qui les
+  lance** → auto-suicide de la session. Utiliser un motif absent de la
+  commande, ou filtrer sur `argv[0]` via `/proc/*/cmdline`.
+- `ps -A --sort=-pcpu` coûte **300 % de CPU** dans l'invité (chaque `sort`
+  fork des dizaines de fois) : pour mesurer, lire `/proc/*/stat` directement
+  — et noter qu'un script de mesure qui fork se pollue lui-même.
+- `xxd` disparaît avec la toolchain (`binutils`) : utiliser `od -A d -v -t x1`.
+  **`-v` est indispensable** : sans lui, `od` replie les lignes identiques
+  (`*`) et les index d'octets sont fauxs.
+- Le `dpkg` de Termux n'a pas `uninstall` : c'est `apt-get remove`.
+- `apt-get -s` (simulation) est refusé avec d'autres options : raisonner avec
+  `apt-cache rdepends --installed <paquet>` avant toute suppression.
+- Un timeout SSH de 10-15 s est **insuffisant** sous TCG : l'invité peut
+  mettre 40 s à répondre. Utiliser 60-90 s avant de conclure à un blocage.
+- La console série du QEMU est un *fichier* : on peut y **écrire** pour
+  injecter une touche, mais on ne lit pas ce que l'invité répond (seul QEMU
+  lit le fichier). Utile pour débloquer, pas pour diagnostiquer.
+
+## 10. Optimisations encore possibles (prochaine fenêtre de maintenance)
+
+Le boot reste long (9-15 min) à cause de deux choses, mesurées mais non
+appliquées (chaque patch hors ligne impose un redémarrage de la VM) :
+
+1. **cloud-init** tourne à chaque boot (python3 sous TCG) : masquer
+   `cloud-init.target`, `cloud-init-local.service`, `cloud-config.service`,
+   `cloud-final.service` ;
+2. **`systemd-networkd-wait-online`** bloque le boot ~3 min : le masquer
+   (sshd démarre avant le réseau, sans conséquence) ;
+3. repasser la VM sur **1 vCPU** (`VCPUS=1` + `BASE_CPUS=1`) : boot encore
+   plus lent (udev-trigger), mais régime établi encore plus léger.
+
+À faire pendant une fenêtre où l'earnapp peut rester arrêté ~20 min.
