@@ -262,6 +262,10 @@ fn ensure_container(
             &img,
             &src_rootfs,
             &backend,
+            Some(rudocker_core::container::ContainerSource {
+                kind: "image".to_string(),
+                reference: img.to_string(),
+            }),
         )?;
         rudocker_state::insert_container(
             conn,
@@ -307,6 +311,12 @@ pub(crate) fn clone_container(
         image_reference: src.image_reference.clone(),
         backend: src.backend.clone(),
         created_at: now_unix(),
+        // Provenance : le rootfs peut être reconstruit depuis le conteneur
+        // source (clone) ou depuis l'image.
+        source: Some(rudocker_core::container::ContainerSource {
+            kind: "clone".to_string(),
+            reference: src.id.clone(),
+        }),
     };
     let json = serde_json::to_string_pretty(&spec)?;
     std::fs::write(
@@ -371,6 +381,12 @@ async fn start_one(
     let live = rudocker_runtime::proot::pids_for_rootfs(&rootfs);
     if !live.is_empty() {
         return Ok(ServiceOutcome::AlreadyRunning { pids: live });
+    }
+    // Rootfs purgé (`rudocker prune --containers`) : reconstruction à la
+    // demande depuis l'image locale, sans réseau.
+    if !rootfs.is_dir() {
+        let spec = rudocker_core::container::load_spec(root, &view.cont.id)?;
+        rudocker_core::container::restore_container_rootfs(root, &spec)?;
     }
     match spawn_service(root, &view).await {
         Ok((pid, started)) => {
@@ -994,6 +1010,7 @@ services:
             &img,
             &src_root,
             "proot",
+            None,
         )
         .unwrap();
         rudocker_state::insert_container(

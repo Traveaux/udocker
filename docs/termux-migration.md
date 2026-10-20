@@ -223,3 +223,26 @@ les blobs (`layers/`, source de vérité des images) et les rootfs **extraits**
 demande depuis les blobs locaux lors du prochain `rudocker create`
 (`Store::ensure_extracted`), sans réseau (~9 s pour l'image la plus grosse).
 
+### Rootfs des conteneurs arrêtés : purge et restauration
+
+Chaque conteneur retient sa **provenance** (`ContainerSpec.source` :
+`image/<référence>` ou `clone/<id conteneur>`).
+
+```bash
+rudocker prune --containers     # supprime le rootfs des conteneurs arrêtés
+rudocker ps                     # statut « absent » pour ceux-là
+rudocker restore antgain-node   # reconstruit le rootfs (image ou clone)
+```
+
+La reconstruction est **locale** (blobs `layers/`, jamais de réseau) et
+automatique : `rudocker run <conteneur>` et `rudocker service start <nom>`
+restaurent le rootfs s'il manque, au lieu d'échouer. Seuls les conteneurs
+**arrêtés** sont purgés (un conteneur en cours d'exécution garde son rootfs).
+
+Mesuré : 118 Mo libérés pour `antgain-node`, restauration en ~4 s.
+
+⚠️ Le rootfs restauré vient de l'**image** : les modifications locales du
+conteneur (fichiers d'état, identifiants) ne sont pas conservées. Pour une
+instance cloner, le clone est restauré depuis le conteneur source s'il
+existe encore, sinon depuis l'image.
+

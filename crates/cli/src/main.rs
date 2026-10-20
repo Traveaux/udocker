@@ -222,6 +222,16 @@ enum Command {
         /// Purge aussi les journaux de services (hors logs en cours).
         #[arg(long)]
         logs: bool,
+        /// Purge le rootfs des conteneurs arrêtés (reconstruit par
+        /// `rudocker restore`).
+        #[arg(long)]
+        containers: bool,
+    },
+    /// Reconstruit le rootfs d'un conteneur (après `prune --containers`).
+    Restore {
+        /// Conteneurs à reconstruire.
+        #[arg(value_name = "CONTENEUR")]
+        targets: Vec<String>,
     },
 }
 
@@ -736,7 +746,18 @@ async fn cmd_create(
         let _ = plat; // platform fixée par l'image pullée (rappelée dans meta).
     }
     let id = rudocker_core::generate_id();
-    let spec = rudocker_core::container::create_container(root, &id, name, &img, &src, &backend)?;
+    let spec = rudocker_core::container::create_container(
+        root,
+        &id,
+        name,
+        &img,
+        &src,
+        &backend,
+        Some(rudocker_core::container::ContainerSource {
+            kind: "image".to_string(),
+            reference: img.to_string(),
+        }),
+    )?;
     let conn = rudocker_state::open(root)?;
     rudocker_state::insert_container(
         &conn,
@@ -766,8 +787,9 @@ async fn cmd_create(
 }
 
 /// Purge les données reconstructibles : rootfs extraits des images (reconstruits
-/// à la demande depuis `<root>/layers/`) et, en option, journaux de services.
-fn cmd_prune(root: &Path, logs: bool, as_json: bool) -> Result<()> {
+/// à la demande depuis `<root>/layers/`), rootfs des conteneurs arrêtés
+/// (reconstruits par `rudocker restore`) et, en option, journaux de services.
+fn cmd_prune(root: &Path, logs: bool, containers: bool, as_json: bool) -> Result<()> {
     let extracted = root.join("extracted");
     let freed = dir_size(&extracted);
     if extracted.exists() {
@@ -791,22 +813,89 @@ fn cmd_prune(root: &Path, logs: bool, as_json: bool) -> Result<()> {
             }
         }
     }
+    // Rootfs des conteneurs arrêtés : supprimés, mais le conteneur reste
+    // déclaré (reconstructible via `rudocker restore`).
+    let mut pruned: Vec<String> = Vec::new();
+    let mut containers_freed = 0u64;
+    if containers {
+        let conn = rudocker_state::open(root)?;
+        for row in rudocker_state::list_containers(&conn)? {
+            let rootfs = rudocker_core::container::container_rootfs(root, &row.id);
+            if !rootfs.is_dir() {
+                continue;
+            }
+            // Un conteneur en cours d'exécution garde son rootfs.
+            if !rudocker_runtime::proot::pids_for_rootfs(&rootfs).is_empty() {
+                continue;
+            }
+            containers_freed += dir_size(&rootfs);
+            std::fs::remove_dir_all(&rootfs)
+                .with_context(|| format!("suppression {}", rootfs.display()))?;
+            pruned.push(row.id.clone());
+        }
+    }
     if as_json {
         emit_json(&serde_json::json!({
             "extracted_freed_bytes": freed,
             "logs_truncated_bytes": logs_freed,
+            "containers_pruned": pruned,
+            "containers_freed_bytes": containers_freed,
         }));
     } else {
         println!(
             "purge : {} Mo de rootfs extraits (reconstruits à la demande)",
             freed / (1024 * 1024)
         );
+        if containers {
+            println!(
+                "purge : {} Mo de rootfs de conteneurs arrêtés ({} conteneur(s) — `rudocker restore`)",
+                containers_freed / (1024 * 1024),
+                pruned.len()
+            );
+            for id in &pruned {
+                println!("  purgé : {id}");
+            }
+        }
         if logs {
             println!(
                 "purge : {} Mo de journaux tronqués",
                 logs_freed / (1024 * 1024)
             );
         }
+    }
+    Ok(())
+}
+
+/// Reconstruit le rootfs d'un conteneur depuis sa provenance (image locale ou
+/// conteneur source). Aucune écriture réseau : les couches sont locales.
+fn cmd_restore(root: &Path, targets: &[String], as_json: bool) -> Result<()> {
+    let conn = rudocker_state::open(root)?;
+    let rows = rudocker_state::list_containers(&conn)?;
+    let mut restored = Vec::new();
+    for target in targets {
+        let row = rows
+            .iter()
+            .find(|r| r.id == *target || r.name.as_deref() == Some(target.as_str()))
+            .ok_or_else(|| anyhow::anyhow!("conteneur '{target}' introuvable"))?;
+        let spec = rudocker_core::container::load_spec(root, &row.id)
+            .with_context(|| format!("spec de '{}'", row.id))?;
+        let rootfs = rudocker_core::container::container_rootfs(root, &row.id);
+        let label = row.name.clone().unwrap_or_else(|| row.id.clone());
+        if rootfs.is_dir() {
+            if !as_json {
+                println!("{label} : rootfs déjà présent");
+            }
+            continue;
+        }
+        rudocker_core::container::restore_container_rootfs(root, &spec)
+            .with_context(|| format!("restauration de '{target}'"))?;
+        restored.push(row.id.clone());
+        if !as_json {
+            println!("{label} : rootfs reconstruit");
+        }
+    }
+    if as_json {
+        emit_json(&serde_json::json!({"restored": restored}));
     }
     Ok(())
 }
@@ -841,6 +930,10 @@ fn refresh_runtime_status(
         if let Some(pid) = rudocker_runtime::proot::pid_for_rootfs(&rootfs) {
             row.status = "running".to_string();
             row.pid = Some(pid);
+        } else if !rootfs.is_dir() {
+            // Rootfs purgé : reconstructible via `rudocker restore`.
+            row.status = "absent".to_string();
+            row.pid = None;
         }
     }
     row
@@ -1236,6 +1329,12 @@ async fn cmd_run(
         bail!("interne: id conteneur manquant");
     }
     let spec = rudocker_core::container::load_spec(root, &id)?;
+    // Rootfs purgé (`rudocker prune --containers`) : on le reconstruit à la
+    // demande plutôt que d'échouer.
+    if !rudocker_core::container::container_rootfs(root, &id).is_dir() {
+        rudocker_core::container::restore_container_rootfs(root, &spec)
+            .with_context(|| format!("rootfs absent de '{target}'"))?;
+    }
     let backend = if flag_or_stored == "auto" {
         if spec.backend == "auto" {
             effective_backend(root, "auto")?
@@ -1327,8 +1426,18 @@ async fn resolve_or_pull_image_as_container(
         }
         let src = rudocker_core::busybox::materialize_seed(root)?;
         let id = rudocker_core::generate_id();
-        let spec =
-            rudocker_core::container::create_container(root, &id, None, &img, &src, &backend)?;
+        let spec = rudocker_core::container::create_container(
+            root,
+            &id,
+            None,
+            &img,
+            &src,
+            &backend,
+            Some(rudocker_core::container::ContainerSource {
+                kind: "image".to_string(),
+                reference: img.to_string(),
+            }),
+        )?;
         rudocker_state::insert_container(
             conn,
             rudocker_state::NewContainer {
@@ -1356,7 +1465,18 @@ async fn resolve_or_pull_image_as_container(
         &stored.meta.platform_arch,
     );
     let id = rudocker_core::generate_id();
-    let spec = rudocker_core::container::create_container(root, &id, None, &img, &src, &backend)?;
+    let spec = rudocker_core::container::create_container(
+        root,
+        &id,
+        None,
+        &img,
+        &src,
+        &backend,
+        Some(rudocker_core::container::ContainerSource {
+            kind: "image".to_string(),
+            reference: img.to_string(),
+        }),
+    )?;
     rudocker_state::insert_container(
         conn,
         rudocker_state::NewContainer {
@@ -1689,7 +1809,8 @@ async fn main() -> Result<()> {
             }
         },
         Command::Clone { source, name } => supervisor::cmd_clone(&root, &source, &name, cli.json),
-        Command::Prune { logs } => cmd_prune(&root, logs, cli.json),
+        Command::Prune { logs, containers } => cmd_prune(&root, logs, containers, cli.json),
+        Command::Restore { targets } => cmd_restore(&root, &targets, cli.json),
         other => {
             let (name, phase) = match other {
                 Command::Logs { .. } => ("logs", "Phase 3"),

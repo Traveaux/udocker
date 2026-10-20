@@ -6,6 +6,17 @@ use crate::errors::CoreError;
 use crate::reference::ImageRef;
 use serde::{Deserialize, Serialize};
 
+/// Provenance d'un conteneur : permet de reconstruire son rootfs à la
+/// demande (`rudocker restore`) après un purge.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContainerSource {
+    /// `image` (rootfs issu d'une image locale) ou `clone` (copie d'un
+    /// autre conteneur).
+    pub kind: String,
+    /// Référence de l'image ou id du conteneur source.
+    pub reference: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContainerSpec {
     pub id: String,
@@ -13,6 +24,9 @@ pub struct ContainerSpec {
     pub image_reference: String,
     pub backend: String,
     pub created_at: i64,
+    /// Provenance (absent sur les conteneurs créés avant cette version).
+    #[serde(default)]
+    pub source: Option<ContainerSource>,
 }
 
 pub fn containers_dir(root: &std::path::Path) -> std::path::PathBuf {
@@ -63,6 +77,7 @@ pub fn create_container(
     image: &ImageRef,
     src_rootfs: &std::path::Path,
     backend: &str,
+    source: Option<ContainerSource>,
 ) -> Result<ContainerSpec, CoreError> {
     if !src_rootfs.is_dir() {
         return Err(CoreError::Io(format!(
@@ -85,10 +100,46 @@ pub fn create_container(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0),
+        source,
     };
     let json = serde_json::to_string_pretty(&spec)?;
     std::fs::write(container_dir(root, id).join("container.json"), json)?;
     Ok(spec)
+}
+
+/// Reconstruit le rootfs d'un conteneur depuis sa provenance :
+/// 1. clone d'un autre conteneur dont le rootfs est encore présent ;
+/// 2. image locale (les couches sont ré-extraites depuis `<root>/layers/`
+///    si le cache `extracted/` a été purgé, sans réseau).
+pub fn restore_container_rootfs(
+    root: &std::path::Path,
+    spec: &ContainerSpec,
+) -> Result<(), CoreError> {
+    let dest = container_rootfs(root, &spec.id);
+    if dest.is_dir() {
+        return Ok(());
+    }
+    if let Some(source) = &spec.source {
+        if source.kind == "clone" {
+            if let Ok(other) = load_spec(root, &source.reference) {
+                let from = container_rootfs(root, &other.id);
+                if from.is_dir() {
+                    std::fs::create_dir_all(&dest)?;
+                    copy_dir_all(&from, &dest)?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let image = ImageRef::parse(&spec.image_reference)?;
+    let store = crate::store::Store::new(root.to_path_buf());
+    let stored = store
+        .load_image(&image)?
+        .ok_or_else(|| CoreError::Io(format!("image {} absente", spec.image_reference)))?;
+    let src = store.ensure_extracted(&stored.meta)?;
+    std::fs::create_dir_all(&dest)?;
+    copy_dir_all(&src, &dest)?;
+    Ok(())
 }
 
 pub fn load_spec(root: &std::path::Path, id: &str) -> Result<ContainerSpec, CoreError> {
@@ -321,12 +372,86 @@ mod tests {
         std::fs::create_dir_all(src.join("bin")).unwrap();
         std::fs::write(src.join("bin").join("hi"), b"hello").unwrap();
         let img = ImageRef::parse("busybox").unwrap();
-        let spec = create_container(&root, "abc123", Some("test"), &img, &src, "proot").unwrap();
+        let spec =
+            create_container(&root, "abc123", Some("test"), &img, &src, "proot", None).unwrap();
         assert_eq!(spec.id, "abc123");
         let loaded = load_spec(&root, "abc123").unwrap();
         assert_eq!(loaded.name.as_deref(), Some("test"));
         remove_container_tree(&root, "abc123").unwrap();
         assert!(!container_dir(&root, "abc123").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Un conteneur dont le rootfs a été purgé doit être reconstructible
+    /// depuis l'image locale (blobs) ou depuis le conteneur source (clone).
+    #[test]
+    fn restore_rootfs_apres_purge() {
+        use sha2::Digest;
+        let root = std::env::temp_dir().join(format!("rudocker-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = crate::store::Store::new(root.clone());
+        store.ensure_dirs().unwrap();
+
+        // Couche gzip : /data/fichier.
+        let mut tar_bytes = Vec::new();
+        {
+            let enc = flate2::write::GzEncoder::new(&mut tar_bytes, flate2::Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            let data = b"contenu";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_path("data/fichier").unwrap();
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "data/fichier", &data[..])
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(&tar_bytes);
+        let digest = format!("sha256:{}", hex::encode(hasher.finalize()));
+        std::fs::write(store.blob_path(&digest), &tar_bytes).unwrap();
+
+        let img = ImageRef::parse("demo/app:latest").unwrap();
+        let meta = crate::store::ImageMeta {
+            reference: img.to_string(),
+            registry: img.registry.clone(),
+            repository: img.repository.clone(),
+            tag: img.tag.clone(),
+            manifest_digest: None,
+            config_digest: "sha256:none".into(),
+            layers: vec![digest],
+            platform_os: "linux".into(),
+            platform_arch: "arm64".into(),
+        };
+        store.save_image(&img, meta.clone()).unwrap();
+        let src = store.ensure_extracted(&meta).unwrap();
+
+        // Conteneur créé depuis l'image.
+        let spec = create_container(
+            &root,
+            "c1",
+            Some("demo"),
+            &img,
+            &src,
+            "proot",
+            Some(ContainerSource {
+                kind: "image".into(),
+                reference: img.to_string(),
+            }),
+        )
+        .unwrap();
+        assert!(container_rootfs(&root, "c1").join("data/fichier").is_file());
+
+        // Purge du rootfs puis restauration.
+        std::fs::remove_dir_all(container_rootfs(&root, "c1")).unwrap();
+        assert!(!container_rootfs(&root, "c1").exists());
+        restore_container_rootfs(&root, &spec).unwrap();
+        assert_eq!(
+            std::fs::read(container_rootfs(&root, "c1").join("data/fichier")).unwrap(),
+            b"contenu"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

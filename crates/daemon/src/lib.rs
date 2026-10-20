@@ -494,6 +494,10 @@ async fn containers_create(
         &img,
         &src,
         &backend,
+        Some(rudocker_core::container::ContainerSource {
+            kind: "image".to_string(),
+            reference: img.to_string(),
+        }),
     ) {
         Ok(s) => s,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),

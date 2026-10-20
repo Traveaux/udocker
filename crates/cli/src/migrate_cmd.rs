@@ -911,6 +911,12 @@ fn migrate_container(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0),
+        // Provenance : le rootfs peut être reconstruit depuis l'image locale
+        // (les couches sont ré-extraites depuis <root>/layers/).
+        source: Some(rudocker_core::container::ContainerSource {
+            kind: "image".to_string(),
+            reference: img.to_string(),
+        }),
     };
     let json = serde_json::to_string_pretty(&spec)?;
     std::fs::write(

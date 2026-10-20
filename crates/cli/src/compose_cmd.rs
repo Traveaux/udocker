@@ -369,6 +369,10 @@ pub(crate) async fn cmd_compose_up(
             &img,
             &src,
             &backend,
+            Some(rudocker_core::container::ContainerSource {
+                kind: "image".to_string(),
+                reference: img.to_string(),
+            }),
         )?;
         let conn = rudocker_state::open(root)?;
         rudocker_state::insert_container(
