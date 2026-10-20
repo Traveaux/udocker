@@ -185,3 +185,41 @@ rm -rf $PREFIX/lib/python3.*/site-packages/udocker
 
 Gains mesurés après nettoyage : ~1,3 Go libérés et plus aucun processus
 Python résident.
+
+## 8. Nettoyage de l'environnement Termux
+
+Après bascule, l'environnement contenait beaucoup de fatrans :
+
+| Élément | Poids | Décision |
+|---|---|---|
+| `rust` + `rust-std` + `clang` + `llvm` + `lld` + `libcompiler-rt` + `ndk-sysroot` | ~920 Mo | **supprimés** (toolchain de compilation : le binaire rudocker est statique, compilé hors téléphone) |
+| `udocker` (paquet dpkg Python) + `python-pip` | ~10 Mo | **supprimés** (remplacés par rudocker) |
+| `make`, `pkg-config` | 1 Mo | supprimés (autres, devenus orphelins) |
+| `~/.cache/go-build` | 343 Mo | **supprimé** (Go n'est plus installé) |
+| `$PREFIX/tmp/udocker-*-passwd|group` | 12 Mo | supprimés (reliquats de l'ancien udocker) |
+| `~/.udocker` + sauvegarde de migration | 1,3 Go | supprimés |
+| `python` (25 Mo) | 25 Mo | **conservé** : `glib` en dépend, `glib` est requis par `qemu-system` |
+| `libllvm` (166 Mo) | 166 Mo | **conservé** : `mesa` en dépend, `mesa` est requis par `qemu-system` |
+| `qemu-common` + `qemu-system-aarch64` + mesa/gst/… | ~460 Mo | **conservés** : la VM Debian de l'utilisateur (`~/vm/launcher.sh`) en dépend |
+
+Vérification des dépendances avant suppression (Termux) :
+
+```bash
+apt-cache rdepends --installed <paquet>   # qui dépend de ce paquet ?
+dpkg-query -Wf '${Installed-Size}\t${Package}\n' | sort -rn | head -20
+```
+
+⚠️ Piège : `apt-get uninstall` n'existe pas sur Termux (c'est `apt-get remove`),
+et `apt-get -s` (simulation) n'est pas accepté avec les autres options :
+utiliser `apt-cache rdepends` pour raisonner avant de supprimer.
+
+### Cache d'images : purge et reconstruction
+
+`~/.rudocker` contient trois choses : les conteneurs (rootfs, nécessaires),
+les blobs (`layers/`, source de vérité des images) et les rootfs **extraits**
+(`extracted/`, 726 Mo, uniquement utiles pour *créer* un conteneur).
+
+`rudocker prune` supprime `extracted/` : le rootfs est reconstruit à la
+demande depuis les blobs locaux lors du prochain `rudocker create`
+(`Store::ensure_extracted`), sans réseau (~9 s pour l'image la plus grosse).
+

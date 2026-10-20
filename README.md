@@ -28,6 +28,7 @@ rudocker run demo /bin/echo hello
 rudocker run --image --rm busybox /bin/echo hello   # pull + run éphémère
 rudocker run --offline --image --rm busybox /bin/sh # zéro réseau (seed embarqué)
 rudocker ps | images | rm | rmi | inspect | exec | doctor
+rudocker prune                    # purge les rootfs extraits (reconstruits à la demande)
 
 # Superviseur de services (instances isolées, anti-doublon, autostart)
 rudocker service apply -f ~/.rudocker/services.yaml  # déclare les services

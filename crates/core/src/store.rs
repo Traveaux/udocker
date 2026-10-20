@@ -130,6 +130,63 @@ impl Store {
         out.sort_by(|a, b| a.meta.reference.cmp(&b.meta.reference));
         Ok(out)
     }
+
+    /// Rootfs extrait d'une image (`<root>/extracted/...`).
+    pub fn extracted_path(&self, meta: &ImageMeta) -> std::path::PathBuf {
+        crate::container::extracted_dir(
+            &self.root,
+            &ImageRef {
+                registry: meta.registry.clone(),
+                repository: meta.repository.clone(),
+                tag: meta.tag.clone(),
+                digest: None,
+            },
+            &meta.platform_os,
+            &meta.platform_arch,
+        )
+    }
+
+    /// Vérifie que le rootfs extrait existe et le reconstruit depuis les
+    /// blobs (`<root>/layers/`) si besoin. Permet de purger `extracted/`
+    /// sans perdre la possibilité de créer un conteneur.
+    pub fn ensure_extracted(&self, meta: &ImageMeta) -> Result<std::path::PathBuf, CoreError> {
+        let dest = self.extracted_path(meta);
+        if dest.is_dir() {
+            return Ok(dest);
+        }
+        if meta.layers.is_empty() {
+            return Err(CoreError::Io(format!(
+                "image {} : aucune couche, extraction impossible",
+                meta.reference
+            )));
+        }
+        std::fs::create_dir_all(&dest)?;
+        for digest in &meta.layers {
+            let blob = self.blob_path(digest);
+            if !blob.is_file() {
+                return Err(CoreError::Io(format!(
+                    "couche {digest} absente de {} (re-pull nécessaire)",
+                    self.layers_dir().display()
+                )));
+            }
+            if is_gzip(&blob) {
+                crate::extract::extract_gzip_layer(&blob, &dest)?;
+            } else {
+                crate::extract::extract_layer(&blob, &dest)?;
+            }
+        }
+        Ok(dest)
+    }
+}
+
+/// Vrai si le fichier commence par la magic gzip.
+fn is_gzip(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 2];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .map(|_| magic == [0x1f, 0x8b])
+        .unwrap_or(false)
 }
 
 fn visit_json(dir: &std::path::Path, out: &mut Vec<StoredImage>) -> Result<(), CoreError> {
@@ -172,5 +229,60 @@ mod tests {
     fn blob_path_replaces_colon() {
         let s = Store::new("/tmp/x".into());
         assert!(s.blob_path("sha256:abc").ends_with("sha256_abc"));
+    }
+
+    #[test]
+    fn extracted_reconstruit_depuis_les_blobs() {
+        use sha2::Digest;
+        let root = std::env::temp_dir().join(format!("rudocker-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(root.clone());
+        store.ensure_dirs().unwrap();
+
+        // Couche gzip contenant /hello.
+        let mut tar_bytes = Vec::new();
+        {
+            let enc = flate2::write::GzEncoder::new(&mut tar_bytes, flate2::Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            let data = b"hi-store";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_path("hello").unwrap();
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "hello", &data[..])
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(&tar_bytes);
+        let digest = format!("sha256:{}", hex::encode(hasher.finalize()));
+        std::fs::write(store.blob_path(&digest), &tar_bytes).unwrap();
+
+        let meta = ImageMeta {
+            reference: "demo/app:latest".into(),
+            registry: "registry-1.docker.io".into(),
+            repository: "demo/app".into(),
+            tag: "latest".into(),
+            manifest_digest: None,
+            config_digest: "sha256:none".into(),
+            layers: vec![digest.clone()],
+            platform_os: "linux".into(),
+            platform_arch: "arm64".into(),
+        };
+
+        // 1. Reconstruction initiale.
+        let dest = store.ensure_extracted(&meta).unwrap();
+        assert!(dest.join("hello").is_file());
+
+        // 2. Après purge, reconstruction à la demande.
+        std::fs::remove_dir_all(&dest).unwrap();
+        assert!(!dest.exists());
+        let dest = store.ensure_extracted(&meta).unwrap();
+        assert!(dest.join("hello").is_file());
+        assert_eq!(std::fs::read(dest.join("hello")).unwrap(), b"hi-store");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

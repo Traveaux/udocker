@@ -217,6 +217,12 @@ enum Command {
         #[command(subcommand)]
         action: ServiceAction,
     },
+    /// Purge les données reconstructibles (rootfs extraits des images).
+    Prune {
+        /// Purge aussi les journaux de services (hors logs en cours).
+        #[arg(long)]
+        logs: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -724,13 +730,9 @@ async fn cmd_create(
                 img.short()
             )
         })?;
-        // Le rootfs extrait doit exister (sinon re-pull).
-        src = rudocker_core::container::extracted_dir(
-            root,
-            &img,
-            &stored.meta.platform_os,
-            &stored.meta.platform_arch,
-        );
+        // Le rootfs extrait doit exister : s'il a été purgé, il est
+        // reconstruit depuis les blobs locaux (<root>/layers/), sans réseau.
+        src = store.ensure_extracted(&stored.meta)?;
         let _ = plat; // platform fixée par l'image pullée (rappelée dans meta).
     }
     let id = rudocker_core::generate_id();
@@ -761,6 +763,71 @@ async fn cmd_create(
         println!("  backend : {}", spec.backend);
     }
     Ok(())
+}
+
+/// Purge les données reconstructibles : rootfs extraits des images (reconstruits
+/// à la demande depuis `<root>/layers/`) et, en option, journaux de services.
+fn cmd_prune(root: &Path, logs: bool, as_json: bool) -> Result<()> {
+    let extracted = root.join("extracted");
+    let freed = dir_size(&extracted);
+    if extracted.exists() {
+        std::fs::remove_dir_all(&extracted)
+            .with_context(|| format!("suppression {}", extracted.display()))?;
+    }
+    let mut logs_freed = 0u64;
+    if logs {
+        let conn = rudocker_state::open(root)?;
+        for svc in rudocker_state::list_services(&conn)? {
+            let Some(path) = svc.log_path.clone() else {
+                continue;
+            };
+            let p = PathBuf::from(path);
+            if !p.is_file() {
+                continue;
+            }
+            logs_freed += p.metadata().map(|m| m.len()).unwrap_or(0);
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&p) {
+                let _ = f.set_len(0);
+            }
+        }
+    }
+    if as_json {
+        emit_json(&serde_json::json!({
+            "extracted_freed_bytes": freed,
+            "logs_truncated_bytes": logs_freed,
+        }));
+    } else {
+        println!(
+            "purge : {} Mo de rootfs extraits (reconstruits à la demande)",
+            freed / (1024 * 1024)
+        );
+        if logs {
+            println!(
+                "purge : {} Mo de journaux tronqués",
+                logs_freed / (1024 * 1024)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Taille cumulée d'un répertoire (octets).
+fn dir_size(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            total += dir_size(&entry.path());
+        } else {
+            total += meta.len();
+        }
+    }
+    total
 }
 
 /// Complète le statut SQLite par l'état réel du système : un proot vivant
@@ -1622,6 +1689,7 @@ async fn main() -> Result<()> {
             }
         },
         Command::Clone { source, name } => supervisor::cmd_clone(&root, &source, &name, cli.json),
+        Command::Prune { logs } => cmd_prune(&root, logs, cli.json),
         other => {
             let (name, phase) = match other {
                 Command::Logs { .. } => ("logs", "Phase 3"),
