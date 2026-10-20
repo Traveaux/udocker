@@ -1,0 +1,1028 @@
+//! Superviseur de services : instances isolées, anti-doublon, autostart.
+//!
+//! Un *service* = un conteneur rudocker (rootfs propre) + une commande.
+//! Chaque instance a son propre conteneur et son propre proot : deux
+//! instances d'un même logiciel ne partagent ni rootfs ni état.
+//!
+//! Anti-doublon : un démarrage vérifie qu'aucun proot ne tourne déjà sur le
+//! rootfs du conteneur, et prend un verrou exclusif (flock) par service pour
+//! que deux `start` concurrents ne se marchent pas dessus.
+//!
+//! Autostart : `rudocker service install-boot` installe un script
+//! Termux:Boot (`~/.termux/boot/`) ou une unité systemd utilisateur.
+
+use anyhow::{bail, Context, Result};
+use rudocker_daemon::models::ExecConfig;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use crate::emit_json;
+
+// ---------------------------------------------------------------------------
+// Format de déclaration (YAML)
+// ---------------------------------------------------------------------------
+
+/// Liste d'environnement acceptant mapping YAML ou liste `KEY=VAL`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum EnvList {
+    Map(BTreeMap<String, String>),
+    List(Vec<String>),
+}
+
+impl Default for EnvList {
+    fn default() -> Self {
+        EnvList::List(Vec::new())
+    }
+}
+
+impl EnvList {
+    fn to_vec(&self) -> Vec<String> {
+        match self {
+            EnvList::Map(m) => m.iter().map(|(k, v)| format!("{k}={v}")).collect(),
+            EnvList::List(l) => l.clone(),
+        }
+    }
+}
+
+/// Déclaration d'un service.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ServiceSpec {
+    /// Conteneur cible existant (nom ou id).
+    pub container: Option<String>,
+    /// Image locale à partir de laquelle créer le conteneur.
+    pub image: Option<String>,
+    /// Conteneur source à cloner : instance isolée avec son propre rootfs.
+    pub clone_from: Option<String>,
+    /// Commande (argv) : pas de shell, comme Docker.
+    #[serde(default)]
+    pub command: Vec<String>,
+    /// Variables d'environnement.
+    #[serde(default)]
+    pub environment: EnvList,
+    /// Binds `hote:conteneur`.
+    #[serde(default)]
+    pub volumes: Vec<String>,
+    /// Répertoire de travail dans le conteneur.
+    pub workdir: Option<String>,
+    /// Utilisateur (`root`, `1000`, `1000:100`).
+    pub user: Option<String>,
+    /// Fichier de log (défaut : <root>/containers/<id>/container.log).
+    pub log: Option<String>,
+    /// Démarré automatiquement au boot.
+    #[serde(default)]
+    pub autostart: bool,
+    /// Politique de restart (`no`, `always`, `unless-stopped`, `on-failed`).
+    pub restart: Option<String>,
+    /// Backend (`proot` par défaut).
+    pub backend: Option<String>,
+}
+
+/// Fichier de déclaration : `services: { nom: spec }`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ServiceFile {
+    #[serde(default)]
+    pub services: BTreeMap<String, ServiceSpec>,
+}
+
+// ---------------------------------------------------------------------------
+// Résultats
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "state")]
+pub enum ServiceOutcome {
+    /// Service démarré.
+    Started { pid: u32 },
+    /// Service déjà actif (anti-doublon) : pid(s) existant(s).
+    AlreadyRunning { pids: Vec<u32> },
+    /// Démarrage concurrent déjà en cours (verrou).
+    Busy,
+    /// Service arrêté.
+    Stopped { forced: bool },
+    /// Service déjà arrêté.
+    NotRunning,
+    /// Erreur applicative (le service n'a pas démarré).
+    Failed { reason: String },
+}
+
+// ---------------------------------------------------------------------------
+// Vue interne
+// ---------------------------------------------------------------------------
+
+/// Service résolu : déclaration + conteneur + config d'exécution.
+struct ServiceView {
+    cont: rudocker_state::ContainerRow,
+    exec: ExecConfig,
+    log: PathBuf,
+}
+
+fn service_view(
+    root: &Path,
+    conn: &rusqlite::Connection,
+    svc: &rudocker_state::ServiceRow,
+) -> Result<ServiceView> {
+    let cont = rudocker_state::resolve_container(conn, &svc.container)?
+        .ok_or_else(|| anyhow::anyhow!("conteneur '{}' introuvable", svc.container))?;
+    let exec: ExecConfig = serde_json::from_str(&svc.config_json).unwrap_or_default();
+    let log = svc
+        .log_path
+        .clone()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| rudocker_daemon::lifecycle::log_path_for(root, &cont.id));
+    Ok(ServiceView { cont, exec, log })
+}
+
+// ---------------------------------------------------------------------------
+// apply : déclare les services (idempotent)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn cmd_service_apply(root: &Path, file: &Path, as_json: bool) -> Result<()> {
+    let raw =
+        std::fs::read_to_string(file).with_context(|| format!("lecture {}", file.display()))?;
+    let parsed: ServiceFile = serde_yaml::from_str(&raw)
+        .with_context(|| format!("YAML invalide : {}", file.display()))?;
+    let conn = rudocker_state::open(root)?;
+    let mut applied = Vec::new();
+    for (name, spec) in &parsed.services {
+        let cont = ensure_container(root, &conn, name, spec)?;
+        let exec = build_exec(spec);
+        let config_json = serde_json::to_string(&exec)?;
+        let log = spec
+            .log
+            .clone()
+            .map(|l| expand_home(&l))
+            .unwrap_or_else(|| {
+                rudocker_daemon::lifecycle::log_path_for(root, &cont.id)
+                    .to_string_lossy()
+                    .to_string()
+            });
+        rudocker_state::upsert_service(
+            &conn,
+            rudocker_state::NewService {
+                name,
+                container: &cont.id,
+                config_json: &config_json,
+                log_path: Some(&log),
+                autostart: spec.autostart,
+            },
+        )?;
+        applied.push(serde_json::json!({
+            "service": name, "container": cont.id,
+            "container_name": cont.name, "autostart": spec.autostart,
+            "log": log,
+        }));
+    }
+    if as_json {
+        emit_json(&serde_json::json!({"applied": applied}));
+    } else {
+        for a in &applied {
+            println!(
+                "service {} → conteneur {} (autostart={})",
+                a["service"].as_str().unwrap_or("?"),
+                a["container_name"]
+                    .as_str()
+                    .unwrap_or(a["container"].as_str().unwrap_or("?")),
+                a["autostart"]
+            );
+        }
+        println!("{} service(s) déclaré(s)", applied.len());
+    }
+    Ok(())
+}
+
+/// Construit l'ExecConfig d'un service (env, binds, workdir, user…).
+fn build_exec(spec: &ServiceSpec) -> ExecConfig {
+    let mut binds = Vec::new();
+    for v in &spec.volumes {
+        if let Some((h, c)) = v.split_once(':') {
+            binds.push((expand_home(h), c.to_string()));
+        }
+    }
+    ExecConfig {
+        env: spec.environment.to_vec(),
+        binds,
+        user: spec.user.clone().unwrap_or_default(),
+        workdir: spec.workdir.clone().unwrap_or_default(),
+        cmd: spec.command.clone(),
+        entrypoint: Vec::new(),
+        restart_policy: spec.restart.clone().unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
+/// Trouve ou crée le conteneur d'un service.
+fn ensure_container(
+    root: &Path,
+    conn: &rusqlite::Connection,
+    name: &str,
+    spec: &ServiceSpec,
+) -> Result<rudocker_state::ContainerRow> {
+    // 1. Conteneur explicitement référencé.
+    if let Some(c) = &spec.container {
+        if let Some(row) = rudocker_state::resolve_container(conn, c)? {
+            return Ok(row);
+        }
+        bail!("conteneur '{c}' introuvable (service '{name}')");
+    }
+    // 2. Clone d'un conteneur existant : instance isolée (rootfs propre).
+    if let Some(src) = &spec.clone_from {
+        let source = rudocker_state::resolve_container(conn, src)?
+            .ok_or_else(|| anyhow::anyhow!("conteneur source '{src}' introuvable"))?;
+        // Un conteneur du même nom existe déjà : on le réutilise.
+        if let Some(existing) = rudocker_state::resolve_container(conn, name)? {
+            return Ok(existing);
+        }
+        return clone_container(root, conn, &source, name);
+    }
+    // 3. Création depuis une image locale.
+    if let Some(image) = &spec.image {
+        if let Some(existing) = rudocker_state::resolve_container(conn, name)? {
+            return Ok(existing);
+        }
+        let img = rudocker_core::ImageRef::parse(image)
+            .with_context(|| format!("référence image invalide '{image}'"))?;
+        let store = rudocker_core::store::Store::new(root.to_path_buf());
+        let stored = store
+            .load_image(&img)?
+            .ok_or_else(|| anyhow::anyhow!("image '{image}' absente : `rudocker pull {image}`"))?;
+        let src_rootfs = rudocker_core::container::extracted_dir(
+            root,
+            &img,
+            &stored.meta.platform_os,
+            &stored.meta.platform_arch,
+        );
+        let id = rudocker_core::generate_id();
+        let backend = spec.backend.clone().unwrap_or_else(|| "proot".to_string());
+        let cspec = rudocker_core::container::create_container(
+            root,
+            &id,
+            Some(name),
+            &img,
+            &src_rootfs,
+            &backend,
+        )?;
+        rudocker_state::insert_container(
+            conn,
+            rudocker_state::NewContainer {
+                id: &cspec.id,
+                name: cspec.name.as_deref(),
+                image_reference: &cspec.image_reference,
+                backend: &cspec.backend,
+            },
+        )?;
+        return rudocker_state::resolve_container(conn, &cspec.id)?
+            .ok_or_else(|| anyhow::anyhow!("conteneur créé introuvable"));
+    }
+    bail!("service '{name}' : préciser container, image ou clone_from")
+}
+
+/// Duplique un conteneur (rootfs + config) : instance isolée.
+pub(crate) fn clone_container(
+    root: &Path,
+    conn: &rusqlite::Connection,
+    src: &rudocker_state::ContainerRow,
+    name: &str,
+) -> Result<rudocker_state::ContainerRow> {
+    if rudocker_state::resolve_container(conn, name)?.is_some() {
+        bail!("conteneur '{name}' existe déjà");
+    }
+    let id = rudocker_core::generate_id();
+    let src_rootfs = rudocker_core::container::container_rootfs(root, &src.id);
+    let dst_rootfs = rudocker_core::container::container_rootfs(root, &id);
+    if !src_rootfs.is_dir() {
+        bail!("rootfs absent pour '{}'", src.id);
+    }
+    let stats = rudocker_core::container::copy_rootfs(&src_rootfs, &dst_rootfs, &[])?;
+    if stats.unreadable > 0 || stats.special > 0 {
+        eprintln!(
+            "avertissement: clone de {} : {} entrée(s) illisible(s), {} spécial(aux)",
+            src.id, stats.unreadable, stats.special
+        );
+    }
+    let spec = rudocker_core::container::ContainerSpec {
+        id: id.clone(),
+        name: Some(name.to_string()),
+        image_reference: src.image_reference.clone(),
+        backend: src.backend.clone(),
+        created_at: now_unix(),
+    };
+    let json = serde_json::to_string_pretty(&spec)?;
+    std::fs::write(
+        rudocker_core::container::container_dir(root, &id).join("container.json"),
+        json,
+    )?;
+    rudocker_state::insert_container(
+        conn,
+        rudocker_state::NewContainer {
+            id: &id,
+            name: Some(name),
+            image_reference: &spec.image_reference,
+            backend: &spec.backend,
+        },
+    )?;
+    // La config d'exécution (env, binds…) est conservée.
+    rudocker_state::set_container_config(conn, &id, &src.config_json)?;
+    rudocker_state::set_restart_policy(conn, &id, &src.restart_policy)?;
+    rudocker_state::resolve_container(conn, &id)?
+        .ok_or_else(|| anyhow::anyhow!("conteneur cloné introuvable"))
+}
+
+/// Commande `rudocker clone <source> --name <nom>`.
+pub(crate) fn cmd_clone(root: &Path, source: &str, name: &str, as_json: bool) -> Result<()> {
+    let conn = rudocker_state::open(root)?;
+    let src = rudocker_state::resolve_container(&conn, source)?
+        .ok_or_else(|| anyhow::anyhow!("conteneur '{source}' introuvable"))?;
+    let row = clone_container(root, &conn, &src, name)?;
+    if as_json {
+        emit_json(&serde_json::json!({
+            "id": row.id, "name": row.name, "image": row.image_reference,
+            "backend": row.backend,
+        }));
+    } else {
+        println!("instance créée : {} ({})", row.id, name);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// start / stop
+// ---------------------------------------------------------------------------
+
+/// Démarre un service (anti-doublon + verrou).
+async fn start_one(
+    root: &Path,
+    conn: &rusqlite::Connection,
+    svc: &rudocker_state::ServiceRow,
+) -> Result<ServiceOutcome> {
+    let view = service_view(root, conn, svc)?;
+    let rootfs = rudocker_core::container::container_rootfs(root, &view.cont.id);
+    // Anti-doublon : un proot tourne déjà sur ce rootfs ?
+    let live = rudocker_runtime::proot::pids_for_rootfs(&rootfs);
+    if !live.is_empty() {
+        return Ok(ServiceOutcome::AlreadyRunning { pids: live });
+    }
+    // Verrou exclusif : évite deux démarrages concurrents.
+    let Some(_lock) = lock_service(root, &svc.name)? else {
+        return Ok(ServiceOutcome::Busy);
+    };
+    // Re-vérification sous verrou.
+    let live = rudocker_runtime::proot::pids_for_rootfs(&rootfs);
+    if !live.is_empty() {
+        return Ok(ServiceOutcome::AlreadyRunning { pids: live });
+    }
+    match spawn_service(root, &view).await {
+        Ok((pid, started)) => {
+            rudocker_state::set_running(
+                conn,
+                &view.cont.id,
+                pid,
+                &started,
+                &view.log.to_string_lossy(),
+            )?;
+            Ok(ServiceOutcome::Started { pid })
+        }
+        Err(e) => Ok(ServiceOutcome::Failed {
+            reason: format!("{e:#}"),
+        }),
+    }
+}
+
+/// Arrête un service : TERM de l'invité, puis TERM/KILL du proot.
+async fn stop_one(
+    root: &Path,
+    conn: &rusqlite::Connection,
+    svc: &rudocker_state::ServiceRow,
+) -> Result<ServiceOutcome> {
+    let view = service_view(root, conn, svc)?;
+    let rootfs = rudocker_core::container::container_rootfs(root, &view.cont.id);
+    let pids = rudocker_runtime::proot::pids_for_rootfs(&rootfs);
+    if pids.is_empty() {
+        rudocker_state::set_exited(conn, &view.cont.id, 0)?;
+        return Ok(ServiceOutcome::NotRunning);
+    }
+    // 1. Graceful : le processus invité d'abord (flush des données).
+    for p in &pids {
+        for c in rudocker_runtime::proot::child_pids(*p) {
+            rudocker_runtime::proot::signal_pid(c, rudocker_runtime::proot::SIGTERM);
+        }
+    }
+    let mut forced = false;
+    for _ in 0..20 {
+        if rudocker_runtime::proot::pids_for_rootfs(&rootfs).is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    // 2. Le proot est toujours là : TERM puis KILL.
+    let remaining = rudocker_runtime::proot::pids_for_rootfs(&rootfs);
+    if !remaining.is_empty() {
+        forced = true;
+        for p in &remaining {
+            rudocker_runtime::proot::signal_pid(*p, rudocker_runtime::proot::SIGTERM);
+        }
+        for _ in 0..10 {
+            if rudocker_runtime::proot::pids_for_rootfs(&rootfs).is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        for p in rudocker_runtime::proot::pids_for_rootfs(&rootfs) {
+            rudocker_runtime::proot::signal_pid(p, rudocker_runtime::proot::SIGKILL);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    rudocker_state::set_exited(conn, &view.cont.id, if forced { 137 } else { 143 })?;
+    Ok(ServiceOutcome::Stopped { forced })
+}
+
+pub(crate) async fn cmd_service_start(root: &Path, names: &[String], as_json: bool) -> Result<()> {
+    let conn = rudocker_state::open(root)?;
+    let targets = select_services(&conn, names)?;
+    let mut out = Vec::new();
+    for svc in targets {
+        let outcome = start_one(root, &conn, &svc).await?;
+        if !as_json {
+            println!("{} : {}", svc.name, describe(&outcome));
+        }
+        out.push(serde_json::json!({"service": svc.name, "result": outcome}));
+    }
+    if as_json {
+        emit_json(&serde_json::json!({"started": out}));
+    }
+    Ok(())
+}
+
+pub(crate) async fn cmd_service_stop(root: &Path, names: &[String], as_json: bool) -> Result<()> {
+    let conn = rudocker_state::open(root)?;
+    let targets = select_services(&conn, names)?;
+    let mut out = Vec::new();
+    for svc in targets {
+        let outcome = stop_one(root, &conn, &svc).await?;
+        if !as_json {
+            println!("{} : {}", svc.name, describe(&outcome));
+        }
+        out.push(serde_json::json!({"service": svc.name, "result": outcome}));
+    }
+    if as_json {
+        emit_json(&serde_json::json!({"stopped": out}));
+    }
+    Ok(())
+}
+
+pub(crate) async fn cmd_service_restart(
+    root: &Path,
+    names: &[String],
+    as_json: bool,
+) -> Result<()> {
+    let conn = rudocker_state::open(root)?;
+    let targets = select_services(&conn, names)?;
+    let mut out = Vec::new();
+    for svc in targets {
+        let _ = stop_one(root, &conn, &svc).await?;
+        let outcome = start_one(root, &conn, &svc).await?;
+        if !as_json {
+            println!("{} : {}", svc.name, describe(&outcome));
+        }
+        out.push(serde_json::json!({"service": svc.name, "result": outcome}));
+    }
+    if as_json {
+        emit_json(&serde_json::json!({"restarted": out}));
+    }
+    Ok(())
+}
+
+/// Démarre tous les services (autostart uniquement si `only_autostart`).
+pub(crate) async fn cmd_service_start_all(
+    root: &Path,
+    only_autostart: bool,
+    as_json: bool,
+) -> Result<()> {
+    let conn = rudocker_state::open(root)?;
+    let all = rudocker_state::list_services(&conn)?;
+    let targets: Vec<_> = all
+        .into_iter()
+        .filter(|s| !only_autostart || s.autostart)
+        .collect();
+    let mut out = Vec::new();
+    for svc in targets {
+        let outcome = start_one(root, &conn, &svc).await?;
+        if !as_json {
+            println!("{} : {}", svc.name, describe(&outcome));
+        }
+        out.push(serde_json::json!({"service": svc.name, "result": outcome}));
+    }
+    if as_json {
+        emit_json(&serde_json::json!({"started": out}));
+    }
+    Ok(())
+}
+
+pub(crate) async fn cmd_service_stop_all(root: &Path, as_json: bool) -> Result<()> {
+    let conn = rudocker_state::open(root)?;
+    let targets = rudocker_state::list_services(&conn)?;
+    let mut out = Vec::new();
+    for svc in targets {
+        let outcome = stop_one(root, &conn, &svc).await?;
+        if !as_json {
+            println!("{} : {}", svc.name, describe(&outcome));
+        }
+        out.push(serde_json::json!({"service": svc.name, "result": outcome}));
+    }
+    if as_json {
+        emit_json(&serde_json::json!({"stopped": out}));
+    }
+    Ok(())
+}
+
+/// Sélection des services (par nom) ou tous si `names` est vide.
+fn select_services(
+    conn: &rusqlite::Connection,
+    names: &[String],
+) -> Result<Vec<rudocker_state::ServiceRow>> {
+    let all = rudocker_state::list_services(conn)?;
+    if names.is_empty() {
+        return Ok(all);
+    }
+    let mut out = Vec::new();
+    for n in names {
+        let row = rudocker_state::get_service(conn, n)?
+            .ok_or_else(|| anyhow::anyhow!("service '{n}' inconnu"))?;
+        out.push(row);
+    }
+    Ok(out)
+}
+
+fn describe(o: &ServiceOutcome) -> String {
+    match o {
+        ServiceOutcome::Started { pid } => format!("démarré (pid {pid})"),
+        ServiceOutcome::AlreadyRunning { pids } => format!(
+            "déjà actif (pid {})",
+            pids.iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        ServiceOutcome::Busy => "déjà en cours de démarrage (verrou)".to_string(),
+        ServiceOutcome::Stopped { forced } => {
+            if *forced {
+                "arrêté (forcé)".to_string()
+            } else {
+                "arrêté".to_string()
+            }
+        }
+        ServiceOutcome::NotRunning => "déjà arrêté".to_string(),
+        ServiceOutcome::Failed { reason } => format!("échec : {reason}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ls / status / logs
+// ---------------------------------------------------------------------------
+
+pub(crate) fn cmd_service_ls(root: &Path, as_json: bool) -> Result<()> {
+    let conn = rudocker_state::open(root)?;
+    let list = rudocker_state::list_services(&conn)?;
+    let mut rows = Vec::new();
+    for svc in &list {
+        let live = rudocker_runtime::proot::pids_for_rootfs(
+            &rudocker_core::container::container_rootfs(root, &svc.container),
+        );
+        let cont_name = rudocker_state::resolve_container(&conn, &svc.container)?
+            .and_then(|c| c.name)
+            .unwrap_or_default();
+        rows.push(serde_json::json!({
+            "name": svc.name,
+            "container": svc.container,
+            "container_name": cont_name,
+            "running": !live.is_empty(),
+            "pids": live,
+            "autostart": svc.autostart,
+            "log": svc.log_path,
+        }));
+    }
+    if as_json {
+        emit_json(&serde_json::json!(rows));
+    } else {
+        println!(
+            "{:<16} {:<16} {:<10} {:<8} AUTOSTART",
+            "SERVICE", "CONTENEUR", "ÉTAT", "PID"
+        );
+        for r in &rows {
+            let pids = r["pids"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|v| v.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            println!(
+                "{:<16} {:<16} {:<10} {:<8} {}",
+                r["name"].as_str().unwrap_or("?"),
+                r["container_name"].as_str().unwrap_or("?"),
+                if r["running"].as_bool().unwrap_or(false) {
+                    "running"
+                } else {
+                    "stopped"
+                },
+                pids,
+                r["autostart"]
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn cmd_service_logs(
+    root: &Path,
+    name: &str,
+    tail: Option<usize>,
+    follow: bool,
+    as_json: bool,
+) -> Result<()> {
+    let conn = rudocker_state::open(root)?;
+    let svc = rudocker_state::get_service(&conn, name)?
+        .ok_or_else(|| anyhow::anyhow!("service '{name}' inconnu"))?;
+    let view = service_view(root, &conn, &svc)?;
+    if !view.log.exists() {
+        bail!("log absent : {}", view.log.display());
+    }
+    let content = std::fs::read_to_string(&view.log).unwrap_or_default();
+    let lines: Vec<&str> = content.lines().collect();
+    let start = match tail {
+        Some(n) => lines.len().saturating_sub(n),
+        None => 0,
+    };
+    if as_json {
+        emit_json(&serde_json::json!({
+            "service": name, "log": view.log, "lines": &lines[start..],
+        }));
+    } else {
+        for l in &lines[start..] {
+            println!("{l}");
+        }
+    }
+    if follow {
+        let mut pos = content.len();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let Ok(data) = std::fs::read(&view.log) else {
+                continue;
+            };
+            if data.len() > pos {
+                let chunk = String::from_utf8_lossy(&data[pos..]).to_string();
+                pos = data.len();
+                print!("{chunk}");
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// autostart
+// ---------------------------------------------------------------------------
+
+/// Installe l'autostart : script Termux:Boot et/ou unité systemd utilisateur.
+pub(crate) fn cmd_service_install_boot(root: &Path, as_json: bool) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let mut installed = Vec::new();
+
+    // Termux:Boot (~/.termux/boot/rudocker-services).
+    if rudocker_core::net::is_termux() {
+        let boot_dir = dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".termux")
+            .join("boot");
+        std::fs::create_dir_all(&boot_dir)?;
+        let script = boot_dir.join("rudocker-services");
+        let content = "#!/data/data/com.termux/files/usr/bin/bash\n\
+             # Autostart rudocker (Termux:Boot)\n\
+             export PATH=\"$PREFIX/bin:$PATH\"\n\
+             \"$PREFIX/bin/rudocker\" service start-all --autostart >> \"$HOME/rudocker-boot.log\" 2>&1\n";
+        std::fs::write(&script, content)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        }
+        installed.push(serde_json::json!({
+            "kind": "termux-boot", "path": script.to_string_lossy(),
+            "note": "l'application Termux:Boot doit être installée",
+        }));
+    }
+
+    // systemd utilisateur.
+    if Path::new("/run/systemd/system").is_dir() {
+        let unit_dir = dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".config")
+            .join("systemd")
+            .join("user");
+        std::fs::create_dir_all(&unit_dir)?;
+        let unit = unit_dir.join("rudocker-services.service");
+        let content = format!(
+            "[Unit]\nDescription=rudocker services (instances isolées)\n\
+             After=network.target\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\n\
+             ExecStart={} service start-all\n\n[Install]\nWantedBy=default.target\n",
+            exe.to_string_lossy()
+        );
+        std::fs::write(&unit, content)?;
+        installed.push(serde_json::json!({
+            "kind": "systemd-user", "path": unit.to_string_lossy(),
+            "note": "systemctl --user enable --now rudocker-services",
+        }));
+    }
+
+    if installed.is_empty() {
+        bail!("aucun mécanisme d'autostart détecté (Termux:Boot ou systemd utilisateur)");
+    }
+    let _ = root;
+    if as_json {
+        emit_json(&serde_json::json!({"installed": installed}));
+    } else {
+        for i in &installed {
+            println!(
+                "{} : {}",
+                i["kind"].as_str().unwrap_or("?"),
+                i["path"].as_str().unwrap_or("?")
+            );
+            if let Some(note) = i["note"].as_str() {
+                println!("  → {note}");
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// interne
+// ---------------------------------------------------------------------------
+
+/// Lance le processus invité en arrière-plan (setsid → survit au CLI).
+async fn spawn_service(root: &Path, view: &ServiceView) -> Result<(u32, String)> {
+    let rootfs = rudocker_core::container::container_rootfs(root, &view.cont.id);
+    let mut argv_cmd = view.exec.entrypoint.clone();
+    argv_cmd.extend(view.exec.cmd.clone());
+    if argv_cmd.is_empty() {
+        argv_cmd.push("/bin/sh".to_string());
+    }
+    let backend = if view.cont.backend.is_empty() {
+        "proot".to_string()
+    } else {
+        view.cont.backend.clone()
+    };
+    let argv = match backend.as_str() {
+        "proot" => {
+            let bin = rudocker_runtime::proot::find_proot(root)
+                .ok_or_else(|| anyhow::anyhow!("proot introuvable (setup --install-proot)"))?;
+            let opts = rudocker_runtime::proot::ProotOptions {
+                binds: view.exec.binds.clone(),
+                workdir: if view.exec.workdir.is_empty() {
+                    None
+                } else {
+                    Some(view.exec.workdir.clone())
+                },
+                emulate_root: view.exec.user == "root" || view.exec.user == "0",
+                env: vec![],
+            };
+            rudocker_runtime::proot::build_argv(&bin, &rootfs, &opts, &argv_cmd)
+        }
+        "bwrap" => {
+            let bin = rudocker_runtime::bwrap::find_bwrap()
+                .ok_or_else(|| anyhow::anyhow!("bwrap introuvable"))?;
+            let opts = rudocker_runtime::bwrap::BwrapOptions {
+                binds: view.exec.binds.clone(),
+                workdir: if view.exec.workdir.is_empty() {
+                    None
+                } else {
+                    Some(view.exec.workdir.clone())
+                },
+                env: vec![],
+            };
+            rudocker_runtime::bwrap::build_argv(&bin, &rootfs, &opts, &argv_cmd)
+        }
+        other => bail!("backend '{other}' non supporté par le superviseur (proot|bwrap)"),
+    };
+    // Log : création si absent, append sinon.
+    if let Some(parent) = view.log.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&view.log)
+        .with_context(|| format!("log {}", view.log.display()))?;
+    let stdout = log_file.try_clone()?;
+    let stderr = log_file.try_clone()?;
+    let mut cmd = tokio::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::from(stdout));
+    cmd.stderr(std::process::Stdio::from(stderr));
+    // Termux injecte LD_PRELOAD=libtermux-exec-ld-preload.so : ce preload
+    // réécrit les chemins (`/bin/sh` → `$PREFIX/bin/sh`) et casse les scripts
+    // du conteneur (ENOENT sur l'interpréteur). On le retire avant d'appliquer
+    // l'environnement du conteneur (qui peut redéfinir LD_LIBRARY_PATH pour
+    // l'invité, exactement comme le fait udocker).
+    cmd.env_remove("LD_PRELOAD");
+    cmd.env_remove("LD_LIBRARY_PATH");
+    cmd.env_remove("LD_AUDIT");
+    for e in &view.exec.env {
+        if let Some((k, v)) = e.split_once('=') {
+            cmd.env(k, v);
+        }
+    }
+    cmd.kill_on_drop(false);
+    // Détachement : nouvelle session → survit à la fin du CLI.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid() est async-signal-safe, aucun état Rust touché.
+        unsafe {
+            cmd.as_std_mut().pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    let child = cmd.spawn().with_context(|| format!("spawn {}", argv[0]))?;
+    let pid = child
+        .id()
+        .ok_or_else(|| anyhow::anyhow!("pid inconnu après spawn"))?;
+    let started = now_rfc3339();
+    Ok((pid, started))
+}
+
+/// Verrou exclusif par service (flock) : empêche les démarrages concurrents.
+fn lock_service(root: &Path, name: &str) -> Result<Option<std::fs::File>> {
+    let dir = root.join("locks");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{}.lock", sanitize(name)));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("verrou {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: fd valide, flock n'alloue pas.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            return Ok(None);
+        }
+    }
+    Ok(Some(file))
+}
+
+fn sanitize(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn expand_home(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest).to_string_lossy().to_string();
+        }
+    }
+    path.to_string()
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn now_rfc3339() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| "0001-01-01T00:00:00Z".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_service_yaml() {
+        let yaml = r#"
+services:
+  honeygain:
+    clone_from: honeygain
+    command: ["./honeygain", "-tou-accept"]
+    environment:
+      HOME: /app
+      TERM: xterm-256color
+    volumes: ["/data/data/com.termux/files/home/.hg:/data"]
+    workdir: /app
+    autostart: true
+    restart: unless-stopped
+  tm:
+    container: tm
+    command: ["/usr/local/bin/cli", "start", "accept"]
+    environment:
+      - HOME=/
+    log: ~/traffmonetizer.log
+"#;
+        let file: ServiceFile = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(file.services.len(), 2);
+        let hg = &file.services["honeygain"];
+        assert_eq!(hg.clone_from.as_deref(), Some("honeygain"));
+        assert_eq!(hg.command.len(), 2);
+        assert!(hg.autostart);
+        let env = hg.environment.to_vec();
+        assert!(env.contains(&"HOME=/app".to_string()));
+        assert_eq!(hg.volumes.len(), 1);
+        let tm = &file.services["tm"];
+        assert_eq!(tm.environment.to_vec(), vec!["HOME=/".to_string()]);
+        assert_eq!(tm.log.as_deref(), Some("~/traffmonetizer.log"));
+        assert!(!tm.autostart);
+    }
+
+    #[test]
+    fn exec_config_construit() {
+        let spec = ServiceSpec {
+            command: vec!["/bin/echo".into(), "hi".into()],
+            environment: EnvList::List(vec!["A=1".into()]),
+            volumes: vec!["/host:/cont".into()],
+            workdir: Some("/app".into()),
+            user: Some("root".into()),
+            restart: Some("always".into()),
+            ..Default::default()
+        };
+        let exec = build_exec(&spec);
+        assert_eq!(exec.cmd, vec!["/bin/echo", "hi"]);
+        assert_eq!(exec.env, vec!["A=1"]);
+        assert_eq!(exec.binds, vec![("/host".to_string(), "/cont".to_string())]);
+        assert_eq!(exec.workdir, "/app");
+        assert_eq!(exec.user, "root");
+        assert_eq!(exec.restart_policy, "always");
+    }
+
+    #[test]
+    fn clone_cree_un_conteneur_isole() {
+        let root = std::env::temp_dir().join(format!("rudocker-clone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let conn = rudocker_state::open(&root).unwrap();
+        // Rootfs source (hors dépôt) avec un fichier d'état.
+        let src_root = root.join("srcroot");
+        std::fs::create_dir_all(src_root.join("data")).unwrap();
+        std::fs::write(src_root.join("data").join("state"), b"source").unwrap();
+        let src_id = "srcid";
+        let img = rudocker_core::ImageRef::parse("demo/app:latest").unwrap();
+        rudocker_core::container::create_container(
+            &root,
+            src_id,
+            Some("src"),
+            &img,
+            &src_root,
+            "proot",
+        )
+        .unwrap();
+        rudocker_state::insert_container(
+            &conn,
+            rudocker_state::NewContainer {
+                id: src_id,
+                name: Some("src"),
+                image_reference: "demo/app:latest",
+                backend: "proot",
+            },
+        )
+        .unwrap();
+        let src = rudocker_state::resolve_container(&conn, "src")
+            .unwrap()
+            .unwrap();
+        let clone = clone_container(&root, &conn, &src, "dst").unwrap();
+        assert_ne!(clone.id, src.id);
+        assert_eq!(clone.name.as_deref(), Some("dst"));
+        // Rootfs distincts : l'état n'est pas partagé.
+        let src_state =
+            rudocker_core::container::container_rootfs(&root, src_id).join("data/state");
+        let dst_state =
+            rudocker_core::container::container_rootfs(&root, &clone.id).join("data/state");
+        assert!(src_state.is_file());
+        assert!(dst_state.is_file());
+        // Écrire dans l'instance ne touche pas la source.
+        std::fs::write(&dst_state, b"clone-modifie").unwrap();
+        assert_eq!(std::fs::read(&src_state).unwrap(), b"source");
+        assert_eq!(std::fs::read(&dst_state).unwrap(), b"clone-modifie");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

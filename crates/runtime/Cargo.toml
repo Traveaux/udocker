@@ -1,0 +1,18 @@
+[package]
+name = "rudocker-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rudocker-core = { path = "../core" }
+libc.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+dirs.workspace = true
+reqwest.workspace = true
+flate2.workspace = true
+tar.workspace = true

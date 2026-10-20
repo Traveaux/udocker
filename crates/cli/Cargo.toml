@@ -1,0 +1,37 @@
+[package]
+name = "rudocker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rudocker"
+path = "src/main.rs"
+
+[dependencies]
+rudocker-core = { path = "../core" }
+rudocker-runtime = { path = "../runtime" }
+rudocker-state = { path = "../state" }
+rudocker-daemon = { path = "../daemon" }
+rudocker-network = { path = "../network" }
+rudocker-compose = { path = "../compose" }
+rudocker-build = { path = "../build" }
+rusqlite.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+dirs.workspace = true
+libc.workspace = true
+serde_yaml.workspace = true
+time.workspace = true
+sha2.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+flate2.workspace = true
+tar.workspace = true

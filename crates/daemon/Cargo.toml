@@ -1,0 +1,27 @@
+[package]
+name = "rudocker-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio-stream.workspace = true
+futures-util.workspace = true
+nix.workspace = true
+time.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true
+hex.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tower.workspace = true
+rudocker-core = { path = "../core" }
+rudocker-runtime = { path = "../runtime" }
+rudocker-state = { path = "../state" }
+rudocker-network = { path = "../network" }

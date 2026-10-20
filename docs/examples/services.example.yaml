@@ -1,0 +1,68 @@
+# Exemple de déclaration de services (valeurs fictives).
+# Copier vers ~/.rudocker/services.yaml et compléter les secrets.
+# Le fichier réel contient des tokens : il ne doit JAMAIS être versionné.
+
+services:
+  # Instance isolée : clone du conteneur "honeygain" (rootfs propre),
+  # son propre proot, son propre état.
+  honeygain-2:
+    clone_from: honeygain
+    command: ["./honeygain", "-tou-accept", "-email", "user@example.org",
+              "-pass", "CHANGE-ME", "-device", "my-device"]
+    environment:
+      - "HOME=/app"
+      - "LD_LIBRARY_PATH=/usr/lib"
+      - "USER=appuser"
+      - "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      - "TERM=xterm-256color"
+    workdir: "/app"
+    log: "~/honeygain2.log"
+    backend: "proot"
+    autostart: true
+    restart: "unless-stopped"
+
+  # Conteneur existant, démarré par rudocker.
+  mindustry:
+    container: mindustry
+    command: ["java", "-XX:+UseSerialGC", "-Xms16m", "-Xmx96m",
+              "-Djava.awt.headless=true", "-jar", "/app/panel.jar"]
+    environment:
+      - "HOME=/root"
+      - "MINDUSTRY_MODE=survival"
+      - "PANEL_PORT=8080"
+      - "SECRET_TOKEN=CHANGE-ME"
+    volumes:
+      - "/data/data/com.termux/files/home/mindustry/data:/data"
+    workdir: "/data"
+    user: "root"
+    log: "~/mindustry.log"
+    backend: "proot"
+    autostart: true
+    restart: "unless-stopped"
+
+  # Service créé depuis une image locale (le conteneur est créé au premier
+  # `service apply`).
+  repocket:
+    image: "registry-1.docker.io/repocket/repocket:latest"
+    command: ["/usr/local/bin/repocket"]
+    environment:
+      - "HOME=/root"
+      - "NODE_ENV=production"
+      - "RP_API_KEY=CHANGE-ME"
+    workdir: "/app"
+    user: "root"
+    log: "~/repocket.log"
+    backend: "proot"
+    autostart: true
+    restart: "unless-stopped"
+
+  # Déclaré mais pas démarré au boot (lancement manuel).
+  antgain-node:
+    container: antgain-node
+    command: ["/usr/local/bin/docker-cli-entrypoint.sh"]
+    environment:
+      - "ANTGAIN_API_KEY=CHANGE-ME"
+    log: "~/antgain.log"
+    backend: "proot"
+    autostart: false
+    restart: "unless-stopped"
