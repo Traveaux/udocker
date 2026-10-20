@@ -99,6 +99,11 @@ SystemMaxUse=32M
 # timers inutiles désactivés
 systemctl disable --now dpkg-db-backup.timer fstrim.timer
 
+# boot rapide : cloud-init (python3) et wait-online neutralisés
+systemctl mask cloud-init.target cloud-init-local.service cloud-config.service \
+                 cloud-final.service systemd-networkd-wait-online.service
+# + SEED="" côté hôte : le seed n'est plus monté
+
 # cpuscale : 1 vCPU de base, boucle à 5 s (pas de fork)
 BASE_CPUS=1 / INTERVAL=5
 
@@ -230,9 +235,9 @@ Solution retenue : la VM est passée sur `8081:80` (`~/vm/vm.conf`,
 | zram invité | 2048 Mo | 384 Mo |
 | swappiness | 100 | 10 |
 | Disque invité | 1,1 Go | 810 Mo (caches APT/docs purgés) |
-| **CPU QEMU en régime établi** | 2 cœurs saturés (boucle de hotplug) | **73 % d'un cœur** (fenêtre de 60 s, mesurée depuis l'hôte) |
+| **CPU QEMU en régime établi** | 2 cœurs saturés (boucle de hotplug) | **68-73 % d'un cœur** (fenêtres de 60-90 s, mesurées depuis l'hôte) |
 | CPU de l'earnapp dans l'invité | ~40 % d'un vCPU | ~40 % d'un vCPU (quota 50 %) |
-| Boot complet | — | 9 à 15 min (TCG), optimisations §10 |
+| Boot complet | 9 à 15 min | **~90 s** (cloud-init + wait-online neutralisés) |
 
 ## 9. Pièges rencontrés (Termux + TCG)
 
@@ -254,17 +259,23 @@ Solution retenue : la VM est passée sur `8081:80` (`~/vm/vm.conf`,
   injecter une touche, mais on ne lit pas ce que l'invité répond (seul QEMU
   lit le fichier). Utile pour débloquer, pas pour diagnostiquer.
 
-## 10. Optimisations encore possibles (prochaine fenêtre de maintenance)
+## 10. Optimisations de boot (appliquées)
 
-Le boot reste long (9-15 min) à cause de deux choses, mesurées mais non
-appliquées (chaque patch hors ligne impose un redémarrage de la VM) :
+Les deux postes de la liste précédente ont été appliqués (via SSH, sans
+redémarrage de QEMU) :
 
-1. **cloud-init** tourne à chaque boot (python3 sous TCG) : masquer
-   `cloud-init.target`, `cloud-init-local.service`, `cloud-config.service`,
-   `cloud-final.service` ;
-2. **`systemd-networkd-wait-online`** bloque le boot ~3 min : le masquer
-   (sshd démarre avant le réseau, sans conséquence) ;
-3. repasser la VM sur **1 vCPU** (`VCPUS=1` + `BASE_CPUS=1`) : boot encore
-   plus lent (udev-trigger), mais régime établi encore plus léger.
+| Optimisation | Gain |
+|---|---|
+| `systemctl mask cloud-init.target cloud-init-local.service cloud-config.service cloud-final.service` | plus de python3 au boot (le plus gros poste) |
+| `systemctl mask systemd-networkd-wait-online.service` | ~3 min de boot en moins |
+| `SEED=""` côté hôte (le seed ISO n'est plus monté) | cloud-init n'a plus de datasource à chercher |
 
-À faire pendant une fenêtre où l'earnapp peut rester arrêté ~20 min.
+**Résultat : boot de 9-15 min → ~90 s** (21:21:05 reboot → 21:22:31
+invité opérationnel, SSH disponible à 21:29 en tenant compte des ~40 s de
+latence SSH sous TCG).
+
+Reste possible, mais **déconseillé** : repasser sur 1 vCPU (`VCPUS=1` +
+`BASE_CPUS=1`). Le boot serait encore plus long (udev-trigger) pour un gain
+marginal : le vCPU inactif d'une VM TCG **dort** tant que le invité ne le
+réveille pas — le problème n'était que le *hotplug*, pas le nombre de
+vCPU. Avec 2 vCPU et aucun hotplug, un seul thread TCG travaille réellement.
