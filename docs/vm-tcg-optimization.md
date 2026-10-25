@@ -4,9 +4,9 @@ Retour d'expérience : optimisation d'une VM Debian 13 (arm64) tournant sous
 QEMU **TCG** sur un Redmi 12C (Termux, aarch64, 4 Go de RAM, 8 cœurs), avec
 un unique service (`earnapp`) à faire tourner en continu.
 
-Objectifs : **1 Go de RAM maximum**, CPU le plus faible possible, pas de
-surcharge permanente, et un redémarrage d'EarnApp toutes les 8 h
-(05:00, 13:00, 21:00).
+Objectifs : **1 Go de RAM maximum**, **disque 5 Gio**, CPU le plus faible
+possible, pas de surcharge permanente, et un redémarrage d'EarnApp toutes
+les 8 h (05:00, 13:00, 21:00).
 
 ---
 
@@ -272,19 +272,70 @@ namespace pas le réseau).
 Solution retenue : la VM est passée sur `8081:80` (`~/vm/vm.conf`,
 `FORWARDS="8000:8000 6001:6001 6002:6002 8081:80 8443:443"`).
 
+## 7 bis. Réduire le disque de 85 Gio à 5 Gio
+
+Le disque est une image *raw* sparse. La partition EFI (`vda15`) est **au
+début** (secteur 2048) et la racine (`vda1`) juste après (secteur 262144) :
+seule la fin de `vda1` change, donc la table GPT peut être conservée à
+l'octet près. C'est indispensable ici : `fstab` et `root=PARTUUID=…`
+référencent les **PARTUUID**, qui doivent rester identiques.
+
+Procédure hors ligne (VM arrêtée, image non montée, ~3 min) :
+
+```bash
+cd ~/vm/work
+mv debian.raw debian-85g.raw                  # sauvegarde instantanée
+dd if=debian-85g.raw of=root.img bs=1M skip=128 conv=sparse
+e2fsck -f -y root.img
+resize2fs root.img 4608M                     # fs 4,5 Gio
+truncate -s 4608M root.img
+
+truncate -s 5G debian.raw.new
+dd if=debian-85g.raw of=debian.raw.new bs=1M count=5120 conv=sparse,notrunc
+dd if=root.img of=debian.raw.new bs=4M seek=32 count=1152 conv=sparse,notrunc
+
+python3 gpt_shrink.py debian.raw.new 10485760   # p1.last=total-40 + GPT secours
+parted -s debian.raw.new unit s print           # contrôle indépendant
+mv debian.raw.new debian.raw
+```
+
+Le script de patch GPT est fourni dans le dépôt :
+[`scripts/vm-gpt-shrink.py`](../scripts/vm-gpt-shrink.py) (copié dans `~/vm`
+sur le téléphone). Outils : `e2fsprogs` (`e2fsck`, `resize2fs`) et `parted`
+(`pkg install parted`).
+
+`gpt_shrink.py` ne touche qu'aux structures GPT : `p1.last_lba` ramené à
+`total-40`, `last_usable_lba = total-34`, reconstruction du GPT de secours
+(entrées + en-tête en fin d'image) et du MBR protecteur, CRC32 recalculés.
+Les GUID du disque, de `p1` et de `p15` sont **conservés**.
+
+| | Avant | Après |
+|---|---|---|
+| Disque (`vda`) | 85 Gio | **5 Gio** |
+| Racine (`vda1`) | 84,9 Gio | 4,9 Gio (fs 4,8 Gio après growfs) |
+| ESP (`vda15`) | 127 Mio | 127 Mio, au même endroit |
+| PARTUUID | `d35a5af0…`, `2a86046b…` | **identiques** |
+| Occupation réelle de l'image | 1,6 Gio | 1,7 Gio |
+| Espace libre invité | 80 Gio | 3,8 Gio |
+
+> L'image reste *sparse* : 5 Gio apparents, ~1,7 Gio réellement alloués.
+> `x-systemd.growfs` (déjà dans le fstab) étend le fs à la partition au boot.
+> Sauvegarde : `work/debian-85g.raw` (1,6 Gio) pour un retour arrière
+> immédiat — renommer en `debian.raw` et démarrer.
+
 ## 8. Mesures
 
 | | Avant | Après |
 |---|---|---|
-| RAM VM | 2048 Mo | **1024 Mo** (960 Mo visibles) |
-| RSS de QEMU (hôte) | 450 Mo | ~180 Mo (1 vCPU, tb 64 Mo) |
-| Threads TCG actifs | 6 (dont 4 qui tournaient pour rien) | **1** |
+| RAM VM | 2048 Mo | **1024 Mo** (961 Mo visibles) |
+| RSS de QEMU (hôte) | 450 Mo | 667 Mo (1 Gio de RAM invité + cache TB) |
+| Threads TCG actifs | 6 (dont 4 qui tournaient pour rien) | **2** (un par vCPU) |
 | zram invité | 2048 Mo | 384 Mo |
 | swappiness | 100 | 10 |
-| Disque invité | 1,1 Go | 810 Mo (caches APT/docs purgés) |
-| **CPU QEMU en régime établi** | 2 cœurs saturés (boucle de hotplug) | **68-73 % d'un cœur** (fenêtres de 60-90 s, mesurées depuis l'hôte) |
+| Disque invité | 85 Gio (1,6 Gio réels) | **5 Gio** (4,8 Gio utiles, 812 Mo utilisés ; 1,7 Gio réels) |
+| **CPU QEMU en régime établi** | 2 cœurs saturés (boucle de hotplug) | **63-73 % d'un cœur** (fenêtres de 60-90 s, mesurées depuis l'hôte) |
 | CPU de l'earnapp dans l'invité | ~40 % d'un vCPU | ~40 % d'un vCPU (quota 50 %) |
-| Boot complet | 9 à 15 min | **~90 s** (cloud-init + wait-online neutralisés) |
+| Boot complet | 9 à 15 min | **~90 s** (~3 min après un changement de disque : growfs + rescan udev) |
 
 ## 9. Pièges rencontrés (Termux + TCG)
 

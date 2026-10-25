@@ -132,7 +132,7 @@ Détail : [docs/service-supervisor.md](docs/service-supervisor.md).
 - [docs/service-supervisor.md](docs/service-supervisor.md) — superviseur de services
 - [docs/performance-udocker-vs-rudocker.md](docs/performance-udocker-vs-rudocker.md) — mesures comparatives
 - [docs/examples/services.example.yaml](docs/examples/services.example.yaml) — déclaration de services (sans secrets)
-- [docs/vm-tcg-optimization.md](docs/vm-tcg-optimization.md) — optimisation d'une VM Debian sous QEMU/TCG sur Termux (1 Go, anti-surcharge, redémarrage EarnApp toutes les 8 h)
+- [docs/vm-tcg-optimization.md](docs/vm-tcg-optimization.md) — optimisation d'une VM Debian sous QEMU/TCG sur Termux (1 Go, disque 5 Gio, anti-surcharge, redémarrage EarnApp toutes les 8 h)
 
 ## Dégradés connus (documentés, pas cachés)
 
