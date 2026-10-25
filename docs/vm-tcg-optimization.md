@@ -5,7 +5,8 @@ QEMU **TCG** sur un Redmi 12C (Termux, aarch64, 4 Go de RAM, 8 cœurs), avec
 un unique service (`earnapp`) à faire tourner en continu.
 
 Objectifs : **1 Go de RAM maximum**, CPU le plus faible possible, pas de
-surcharge permanente, et un redémarrage quotidien d'EarnApp vers 5 h.
+surcharge permanente, et un redémarrage d'EarnApp toutes les 8 h
+(05:00, 13:00, 21:00).
 
 ---
 
@@ -38,7 +39,7 @@ LITTLE_VCPUS=0                    # pas de vCPU « à la demande »
 `~/vm/launcher.sh` :
 
 - `-rtc base=utc,clock=host` : l'horloge de l'invité = celle du téléphone
-  (indispensable pour un job à 5 h) ;
+  (indispensable pour des redémarrages à heure fixe) ;
 - `nice -n 5 ionice -c2 -n7` devant QEMU : la VM passe derrière les
   applications du téléphone. **Ne pas descendre plus bas** : à `nice 10` le
   boot de l'invité était starvelé (timeout systemd) ;
@@ -127,26 +128,39 @@ IOSchedulingClass=idle
 RestartSec=30
 ```
 
-## 4. Job quotidien 5 h (arrêt + démarrage)
+## 4. Redémarrage d'EarnApp toutes les 8 h
 
-Timer systemd (pas de cron à installer) :
+Timer systemd (pas de cron à installer). Trois passages par jour :
+**05:00, 13:00 et 21:00** (l'ancre de 5 h demandée est conservée).
+
+`/etc/systemd/system/earnapp-restart.timer`
+```ini
+[Unit]
+Description=Redémarrage d'EarnApp toutes les 8 h (05:00, 13:00, 21:00)
+
+[Timer]
+OnCalendar=*-*-* 05,13,21:00:00
+Persistent=false
+AccuracySec=1min
+Unit=earnapp-restart.service
+```
+
+`Persistent=false` : au démarrage de la VM, `earnapp.service` démarre déjà
+(il est `enabled`). Un rattrapage `Persistent=true` provoquerait un
+arrêt/démarrage inutile juste après chaque boot, pour un service qui vient
+de démarrer. Le prochain créneau planifié suffit — et cela évite de payer
+un cycle de plus sous TCG.
 
 `/etc/systemd/system/earnapp-restart.service`
 ```ini
 [Unit]
-Description=Redémarrage quotidien d'EarnApp (arrêt + démarrage)
+Description=Redémarrage d'EarnApp toutes les 8 h (arrêt + démarrage)
 After=network-online.target
+Wants=network-online.target
+
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/earnapp-restart
-```
-
-`/etc/systemd/system/earnapp-restart.timer`
-```ini
-[Timer]
-OnCalendar=*-*-* 05:00:00
-Persistent=true          # rattrape le job si la VM était éteinte
-AccuracySec=1min
 ```
 
 `/usr/local/sbin/earnapp-restart` :
@@ -158,10 +172,43 @@ systemctl start earnapp.service
 
 > On passe par `systemctl` et non par `earnapp stop && earnapp start` : le
 > service systemd est déjà le propriétaire du processus, un `earnapp start`
-> parallèle créerait un **doublon** (2 workers, 2× CPU). Le résultat
-> observable est identique : arrêt puis démarrage.
+> parallèle créerait un **doublon** (2 workers, 2× CPU) et contournerait les
+> quotas CPU/mémoire ainsi que le `nice 19`. Le résultat observable est
+> identique : arrêt puis démarrage.
 
-Vérification : `systemctl list-timers earnapp-restart.timer`.
+Vérification :
+```bash
+systemctl list-timers earnapp-restart.timer
+systemd-analyze calendar --iterations=3 "*-*-* 05,13,21:00:00"
+```
+
+> **Changement d'horaire** : un `daemon-reload` peut déclencher un rattrapage
+> unique si des créneaux de la nouvelle grille sont déjà passés dans la
+> journée (c'est arrivé lors du passage de 05:00 à 05/13/21). Sans
+> conséquence — un redémarrage de plus — mais il ne faut pas s'étonner de
+> voir une exécution immédiate dans `list-timers`.
+
+### 4 bis. Diagnostic des sorties code 1
+
+EarnApp quitte parfois seul en **code 1** ; `Restart=always` +
+`RestartSec=30` le relance. Les logs applicatifs (`/etc/earnapp/brd_sdk3.log`)
+sont **binaires** et n'aident pas. Le service étant livré avec
+`StandardError=null`, la sortie d'erreur était perdue ; un drop-in la
+redirige vers le journal (plafonné à 32 Mio) :
+
+`/etc/systemd/system/earnapp.service.d/10-diagnostics.conf`
+```ini
+[Service]
+StandardError=journal
+```
+
+Le réglage s'applique au prochain démarrage du processus : inutile de
+l'interrompre. Lecture : `journalctl -u earnapp.service -n 50`.
+
+> Ne pas ajouter `StandardOutput=journal` sans raison : le binaire écrit déjà
+> son propre log applicatif (~3 Mio/4 h) et dupliquer sa sortie standard dans
+> le journal coûterait de l'I/O sous TCG. `stderr` suffit pour les erreurs et
+> les paniques.
 
 ## 5. Le piège de fond : `/boot/efi` en mode emergency
 

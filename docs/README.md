@@ -6,7 +6,7 @@
 | [service-supervisor.md](service-supervisor.md) | Superviseur : instances isolées, anti-doublon, autostart |
 | [performance-udocker-vs-rudocker.md](performance-udocker-vs-rudocker.md) | Mesures comparatives udocker 1.3.17 / rudocker sur le même téléphone |
 | [examples/services.example.yaml](examples/services.example.yaml) | Exemple de déclaration de services (valeurs fictives) |
-| [vm-tcg-optimization.md](vm-tcg-optimization.md) | Optimisation d'une VM Debian sous QEMU/TCG sur Termux : 1 Go, anti-surcharge, job quotidien |
+| [vm-tcg-optimization.md](vm-tcg-optimization.md) | Optimisation d'une VM Debian sous QEMU/TCG sur Termux : 1 Go, anti-surcharge, redémarrage EarnApp toutes les 8 h |
 
 ## Où vivent les données
 
