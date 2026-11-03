@@ -24,7 +24,8 @@ Le binaire :
 - n'a pas besoin de `--privileged`, contrairement à l'image Docker
   communautaire qui embarque systemd.
 
-Le client génère lui-même son UUID et se connecte. L'auto-upgrade
+Le client génère lui-même son UUID et se connecte ; l'enregistrement du
+nœud se fait par `earnapp install` (§ 2.1). L'auto-upgrade
 (`earnapp autoupgrade`) est un service séparé, désactivé dans la VM :
 aucune mise à jour surprise.
 
@@ -36,6 +37,7 @@ Fichiers sur le téléphone :
 ~/earnapp/bin/earnapp      binaire aarch64 (47 Mo), issu de la VM
 ~/earnapp/bin/run.sh       boucle de supervision (voir § 3)
 ~/earnapp/etc/             bind-monté sur /etc/earnapp (uuid, logs, consent)
+~/earnapp/etc.old/         ancien nœud non enregistré (sdk-node-9201…)
 ```
 
 Image et paquets :
@@ -64,6 +66,54 @@ Pièges rencontrés :
 | apt refuse de tourner | sandbox `_apt` | `-o APT::Sandbox::User=root` |
 | heures de restart en UTC | pas de zoneinfo | paquet `tzdata` + `TZ=Europe/Paris` |
 
+### 2.1 Enregistrer le nœud (`install --auto`)
+
+`earnapp run` seul génère un UUID mais **ne crée pas** `registered` ; le lien
+`https://earnapp.com/dashboard/link/<uuid>` répond alors
+« The device is not found ». L'étape qui enregistre le nœud est
+`earnapp install`, exactement ce que fait `install.sh`.
+
+Avec un répertoire de configuration neuf, pour ne pas écraser un nœud
+existant :
+
+```bash
+mkdir -p ~/earnapp/install-etc
+rudocker run -u root \
+  -e PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  -e TMPDIR=/tmp -e HOME=/root -e TZ=Europe/Paris \
+  -v "$HOME/earnapp/bin:/opt/earnapp" \
+  -v "$HOME/earnapp/install-etc:/etc/earnapp" \
+  earnapp /opt/earnapp/earnapp install --auto
+```
+
+Sortie attendue :
+
+```
+✔ Moving /opt/earnapp/earnapp to /usr/bin
+NOTICE: generated uuid: sdk-node-<32 hex>
+✖ Command failed: systemctl daemon-reload   # normal : pas de systemd
+✔ Registered
+⚠ Open the following URL in the browser:
+  https://earnapp.com/r/sdk-node-<32 hex>
+```
+
+Les erreurs `systemctl: not found` sont sans conséquence : l'installateur
+écrit `registered`, `status`, `ver`, puis affiche le lien officiel `/r/`.
+Il déplace aussi le binaire dans le rootfs (`/usr/bin/earnapp`) ; il faut le
+remettre dans le bind host, puis basculer la configuration :
+
+```bash
+R=~/.rudocker/containers/<id>/ROOT
+cp "$R/usr/bin/earnapp" ~/earnapp/bin/earnapp
+chmod 755 ~/earnapp/bin/earnapp
+mv ~/earnapp/etc ~/earnapp/etc.old       # ancien nœud, non enregistré
+mv ~/earnapp/install-etc ~/earnapp/etc
+rm -f "$R/usr/bin/earnapp"               # évite 47 Mo en double
+```
+
+Le service continue d'utiliser `/opt/earnapp/earnapp` (le bind host) ; le
+binaire du rootfs n'est qu'un artefact de l'installateur.
+
 ## 3. Supervision sans systemd
 
 `~/earnapp/bin/run.sh` :
@@ -82,17 +132,36 @@ while :; do
   done
   wait_s=$((next - now))
   echo "[$(date -Is)] start (prochain restart planifie dans ${wait_s}s)"
-  nice -n 19 timeout -k 30 "$wait_s" "$APP" run
+  nice -n 19 "$APP" run &
+  app=$!
+  (
+    sleep "$wait_s"
+    kill -TERM "$app" 2>/dev/null
+    sleep 30
+    kill -KILL "$app" 2>/dev/null
+  ) &
+  killer=$!
+  wait "$app"
   rc=$?
+  kill -TERM "$killer" 2>/dev/null
+  wait "$killer" 2>/dev/null
   echo "[$(date -Is)] arret rc=$rc, relance dans 10s"
   sleep 10
 done
 ```
 
 - redémarrage à **05:00, 13:00, 21:00** heure locale, comme l'ancien timer ;
-- un crash code 1 est relancé après 10 s ;
-- `-k 30` force le KILL si EarnApp ignore SIGTERM ;
+- un crash est relancé après 10 s ;
+- le `sleep` de fond envoie `TERM`, puis `KILL` après 30 s si EarnApp ignore
+  le signal ;
 - aucun cron ni systemd : la boucle est le processus supervisé.
+
+Ne pas utiliser `timeout` de coreutils ici : sous proot, quand EarnApp
+s'arrête (assertion libuv sur `epoll_pwait`), `timeout` échoue avec
+`Function not implemented` / `Pipe call failed` et **la boucle meurt**,
+laissant le nœud arrêté. La version shell ci-dessus utilise `wait` et un
+`sleep` de fond ; testée par `SIGTERM` : `arret rc=143` puis redémarrage
+après 10 s, sans tuer le superviseur.
 
 Déclaration dans `~/.rudocker/services.yaml` :
 
@@ -127,15 +196,28 @@ rudocker service logs earnapp -f
 
 ## 4. Nouveau nœud
 
-Le conteneur a démarré avec un `/etc/earnapp` vierge : il a généré un
-**nouvel UUID** (`sdk-node-<32 hex>`, lisible dans `~/earnapp/etc/uuid`).
-C'est un nœud distinct de l'ancien.
+Deux UUID se sont succédé :
 
-L'enregistrement se fait dans le dashboard EarnApp : c'est le même flux que
-`earnapp showid` → « Add device » → coller l'UUID. Tant que le nœud n'est pas
-réclamé, `~/earnapp/etc/registered` reste vide ; les marqueurs
-`perr_connected_*` et `perr_tun_ready_*` prouvent seulement que le client a
-établi sa connexion sortante.
+| UUID | État |
+|---|---|
+| `sdk-node-9201d81661ed453bb1b308211f28bb32` | généré par `earnapp run`, **non enregistré** ; le lien dashboard répond « device not found ». Config conservée dans `~/earnapp/etc.old`. |
+| `sdk-node-0e8787a375ec413091d0d2d3f998db16` | créé et enregistré par `earnapp install --auto` ; `~/earnapp/etc/registered` contient cet UUID. |
+
+Lien d'enregistrement du nœud actif :
+
+```
+https://earnapp.com/r/sdk-node-0e8787a375ec413091d0d2d3f998db16
+```
+
+Il redirige vers
+`https://earnapp.com/dashboard/link/sdk-node-0e8787a375ec413091d0d2d3f998db16`
+(HTTP 200). Il faut être **connecté au compte EarnApp** dans le navigateur
+pour que le nœud soit rattaché et apparaisse dans les devices.
+
+Ne pas utiliser `/dashboard/link/<uuid>` seul pour un nœud qui n'a pas encore
+été enregistré par `earnapp install` : c'est précisément ce qui produisait
+« The device is not found ». Le lien `/r/<uuid>` est celui que l'installateur
+officiel imprime.
 
 Ne pas lancer l'ancien nœud (VM) et le nouveau (conteneur) en même temps sur
 la même IP publique : deux UUID différents, mais un seul compte.
@@ -144,8 +226,8 @@ la même IP publique : deux UUID différents, mais un seul compte.
 
 | | VM QEMU/TCG | Conteneur proot |
 |---|---|---|
-| RAM | QEMU 357 Mo + invité 226 Mo | **63 Mo** |
-| CPU | QEMU 55 % d'un cœur + invité 32 % | **6,5 %** |
+| RAM | QEMU 357 Mo + invité 226 Mo | **64 Mo** |
+| CPU | QEMU 55 % d'un cœur + invité 32 % | **~7 %** |
 | Disque | 5 Gio | ~200 Mo (image + binaire) |
 
 Après arrêt de la VM : mémoire utilisée 2552 → 2063 Mo, disponible
@@ -160,8 +242,11 @@ vérifier le SHA256, puis :
 rudocker service restart earnapp
 ```
 
-Ne pas utiliser `earnapp autoupgrade` : il remplace `/usr/bin/earnapp`, qui
-n'existe pas dans ce conteneur (le binaire est sur `/opt/earnapp`).
+Ne pas utiliser `earnapp autoupgrade` : il cible `/usr/bin/earnapp` et
+suppose systemd. Le service lance `/opt/earnapp/earnapp`, qui est le bind
+host `~/earnapp/bin/earnapp`. Après un `earnapp install` (voir § 2.1), le
+binaire a été déplacé dans le rootfs : le recopier vers le bind host et
+supprimer la copie du rootfs.
 
 ## 7. Rollback
 
@@ -183,7 +268,7 @@ l'ancien UUID sont intacts.
 
 - **Pas de cgroups** : le proot backend ne peut pas appliquer `CPUQuota` /
   `MemoryMax`. Seul `nice -n 19` est utilisé, comme pour les autres services.
-  La consommation réelle (63 Mo, 6,5 %) rend les quotas inutiles.
+  La consommation réelle (64 Mo, ~7 %) rend les quotas inutiles.
 - **Android peut tuer Termux** : conserver le wake-lock et l'autostart
   Termux:Boot déjà utilisés par les autres services.
 - **proot** : si une future version d'EarnApp utilise un appel système filtré
