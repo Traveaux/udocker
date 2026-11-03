@@ -8,6 +8,11 @@ Objectifs : **1 Go de RAM maximum**, **disque 5 Gio**, CPU le plus faible
 possible, pas de surcharge permanente, et un redémarrage d'EarnApp toutes
 les 8 h (05:00, 13:00, 21:00).
 
+> **Note (2026-11-03)** : EarnApp a été déplacé dans un conteneur `rudocker`
+> ([earnapp-rudocker.md](earnapp-rudocker.md)). La VM est arrêtée et son
+> service EarnApp désactivé ; ce document reste la référence pour
+> l'optimisation QEMU/TCG et le rollback.
+
 ---
 
 ## 1. Diagnostic : pourquoi la VM saturait le téléphone
