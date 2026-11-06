@@ -9,9 +9,9 @@ possible, pas de surcharge permanente, et un redémarrage d'EarnApp toutes
 les 8 h (05:00, 13:00, 21:00).
 
 > **Note (2026-11-03)** : EarnApp a été déplacé dans un conteneur `rudocker`
-> ([earnapp-rudocker.md](earnapp-rudocker.md)). La VM est arrêtée et son
-> service EarnApp désactivé ; ce document reste la référence pour
-> l'optimisation QEMU/TCG et le rollback.
+> ([earnapp-rudocker.md](earnapp-rudocker.md)). La VM a été supprimée après
+> liaison du nouveau nœud ; ce document reste l'historique de l'optimisation
+> QEMU/TCG, mais il n'y a plus de VM ni de rollback.
 
 ---
 
@@ -326,7 +326,8 @@ Les GUID du disque, de `p1` et de `p15` sont **conservés**.
 > L'image reste *sparse* : 5 Gio apparents, ~1,7 Gio réellement alloués.
 > `x-systemd.growfs` (déjà dans le fstab) étend le fs à la partition au boot.
 > Sauvegarde : `work/debian-85g.raw` (1,6 Gio) pour un retour arrière
-> immédiat — renommer en `debian.raw` et démarrer.
+> immédiat — renommer en `debian.raw` et démarrer. **Cette sauvegarde et
+> toute la VM ont été supprimées le 2026-11-03** après migration d'EarnApp.
 
 ## 8. Mesures
 

@@ -2,8 +2,8 @@
 
 Depuis le 2026-11-03, EarnApp ne tourne plus dans la VM Debian : il est
 exécuté dans un conteneur **proot** géré par `rudocker`, avec autostart et
-redémarrage toutes les 8 h. La VM QEMU est arrêtée ; son disque est conservé
-pour rollback (`~/vm/work/debian.raw`).
+redémarrage toutes les 8 h. La VM QEMU a été supprimée le même jour, après
+confirmation que le nouveau nœud était bien lié au compte EarnApp.
 
 ## 1. Pourquoi c'est possible
 
@@ -248,21 +248,23 @@ host `~/earnapp/bin/earnapp`. Après un `earnapp install` (voir § 2.1), le
 binaire a été déplacé dans le rootfs : le recopier vers le bind host et
 supprimer la copie du rootfs.
 
-## 7. Rollback
+## 7. Rollback / VM supprimée
 
-```bash
-rudocker service stop earnapp      # évite deux nœuds simultanés
-bash ~/vm/launcher.sh boot
-```
+Le 2026-11-03, après confirmation que le nouveau nœud était lié au compte,
+la VM et ses disques ont été supprimés (`~/vm`, 4,3 Gio réels) :
 
-Dans l'invité :
+- `~/vm/work/debian.raw` (5 Gio) ;
+- `~/vm/work/debian-85g.raw` (85 Gio apparent, 1,6 Gio réels) ;
+- `~/vm/debian.qcow2.bak-191806` et les scripts de lancement.
 
-```bash
-sudo systemctl enable --now earnapp.service earnapp-restart.timer
-```
+Il n'y a donc plus de rollback vers l'ancien nœud. En cas de besoin, il
+faudrait recréer une VM Debian et réinstaller EarnApp ; la procédure
+d'optimisation reste dans [vm-tcg-optimization.md](vm-tcg-optimization.md).
 
-Les deux unités ont été désactivées lors de la migration ; le disque et
-l'ancien UUID sont intacts.
+L'ancien UUID de la VM (`sdk-node-c242b620199a457ca65b7e53b55cc86c`)
+n'est plus utilisé. Le nœud actif est `sdk-node-0e8787a375ec413091d0d2d3f998db16`.
+L'ancien nœud non enregistré `sdk-node-9201…` n'existe que dans
+`~/earnapp/etc.old`.
 
 ## 8. Limites
 

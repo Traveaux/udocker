@@ -200,7 +200,12 @@ Après bascule, l'environnement contenait beaucoup de fatrans :
 | `~/.udocker` + sauvegarde de migration | 1,3 Go | supprimés |
 | `python` (25 Mo) | 25 Mo | **conservé** : `glib` en dépend, `glib` est requis par `qemu-system` |
 | `libllvm` (166 Mo) | 166 Mo | **conservé** : `mesa` en dépend, `mesa` est requis par `qemu-system` |
-| `qemu-common` + `qemu-system-aarch64` + mesa/gst/… | ~460 Mo | **conservés** : la VM Debian de l'utilisateur (`~/vm/launcher.sh`) en dépend |
+| `qemu-common` + `qemu-system-aarch64` + mesa/gst/… | ~460 Mo | **conservés** : la VM Debian de l'utilisateur (`~/vm/launcher.sh`) en dépendait |
+
+> **Note (2026-11-03)** : la VM a été supprimée après migration d'EarnApp
+> vers un conteneur `rudocker`. Les paquets QEMU/mesa listés ci-dessus ne
+> sont plus nécessaires et peuvent être désinstallés (~460 Mo) ; ils ne
+> l'ont pas été lors de ce nettoyage.
 
 Vérification des dépendances avant suppression (Termux) :
 
