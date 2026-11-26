@@ -6,7 +6,7 @@
 //! - préserve perms/liens via la crate tar (pax). Pas de chown root (rootless).
 
 use crate::errors::CoreError;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -54,10 +54,49 @@ pub fn extract_layer(blob: &Path, dest: &Path) -> Result<(), CoreError> {
     }
 }
 
+/// Rend `rel` et ses ancêtres inscriptibles pendant l'extraction.
+///
+/// Les images positionnent souvent des répertoires en `0555` ; sous un uid
+/// non-root, les entrées suivantes (ou la couche suivante) ne peuvent plus y
+/// écrire. On mémorise le mode à restaurer : pour un répertoire déjà présent,
+/// son mode courant ; pour un répertoire du tar, le mode voulu de l'en-tête.
+fn make_dirs_writable(dest: &Path, rel: &Path, modes: &mut HashMap<PathBuf, std::fs::Permissions>) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut cur = PathBuf::new();
+    for comp in rel.components() {
+        cur.push(comp);
+        let path = dest.join(&cur);
+        if let Ok(md) = std::fs::metadata(&path) {
+            if md.is_dir() {
+                let perm = md.permissions();
+                modes.entry(cur.clone()).or_insert_with(|| perm.clone());
+                let mut tmp = perm;
+                tmp.set_mode(tmp.mode() | 0o700);
+                let _ = std::fs::set_permissions(&path, tmp);
+            }
+        }
+    }
+}
+
+/// Restaure les modes mémorisés une fois l'extraction et les whiteouts finis.
+fn restore_dir_modes(
+    dest: &Path,
+    modes: HashMap<PathBuf, std::fs::Permissions>,
+) -> Result<(), CoreError> {
+    for (rel, perm) in modes {
+        let path = dest.join(rel);
+        if path.is_dir() {
+            std::fs::set_permissions(path, perm)?;
+        }
+    }
+    Ok(())
+}
+
 /// Extrait un flux tar (déjà décompressé) + applique les whiteouts au fil de l'eau.
 /// Stratégie simple et sûre : extrait tout, puis balaye les marqueurs.
 fn extract_tar_stream<R: Read>(stream: R, dest: &Path) -> Result<(), CoreError> {
     let mut archive = tar::Archive::new(stream);
+    let mut dir_modes: HashMap<PathBuf, std::fs::Permissions> = HashMap::new();
     // unpack preserve_permissions par défaut ; on refuse les chemins absolus / .. .
     for entry in archive
         .entries()
@@ -74,6 +113,20 @@ fn extract_tar_stream<R: Read>(stream: R, dest: &Path) -> Result<(), CoreError> 
                 .any(|c| c == std::path::Component::ParentDir)
         {
             continue; // ignore chemins dangereux
+        }
+        // Rend les parents (et le répertoire lui-même) accessibles en écriture
+        // avant l'unpack, qui applique ensuite le mode de l'en-tête.
+        make_dirs_writable(dest, &path, &mut dir_modes);
+        let is_dir = entry.header().entry_type().is_dir();
+        if is_dir {
+            use std::os::unix::fs::PermissionsExt;
+            let wanted = std::fs::Permissions::from_mode(
+                entry
+                    .header()
+                    .mode()
+                    .map_err(|e| CoreError::Io(e.to_string()))?,
+            );
+            dir_modes.insert(path.clone(), wanted);
         }
         // Android interdit les hardlinks dans les données d'application
         // (SELinux) : tar échoue sur les applets busybox. Repli copie.
@@ -108,8 +161,12 @@ fn extract_tar_stream<R: Read>(stream: R, dest: &Path) -> Result<(), CoreError> 
         entry
             .unpack_in(dest)
             .map_err(|e| CoreError::Io(format!("{} : {e}", path.display())))?;
+        if is_dir {
+            make_dirs_writable(dest, &path, &mut dir_modes);
+        }
     }
-    apply_whiteouts(dest)
+    apply_whiteouts(dest)?;
+    restore_dir_modes(dest, dir_modes)
 }
 
 /// Balaye `root` pour appliquer `.wh.*` et `.wh..wh..opq`.
@@ -292,6 +349,46 @@ mod tests {
         let out = dir.join("out");
         extract_layer(&blob, &out).unwrap();
         assert_eq!(std::fs::read(out.join("bin/tool2")).unwrap(), b"abc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readonly_dir_is_writable_during_extraction() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rudocker-rodir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut tar_bytes: Vec<u8> = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let mut d = tar::Header::new_gnu();
+            d.set_entry_type(tar::EntryType::Directory);
+            d.set_size(0);
+            d.set_mode(0o555);
+            d.set_cksum();
+            builder.append_data(&mut d, "app/venv/", &[][..]).unwrap();
+            let mut f = tar::Header::new_gnu();
+            f.set_size(4);
+            f.set_mode(0o644);
+            f.set_cksum();
+            builder
+                .append_data(&mut f, "app/venv/tool", &b"test"[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let blob = dir.join("layer.tar");
+        std::fs::write(&blob, tar_bytes).unwrap();
+        let out = dir.join("out");
+        extract_layer(&blob, &out).unwrap();
+        assert_eq!(std::fs::read(out.join("app/venv/tool")).unwrap(), b"test");
+        assert_eq!(
+            std::fs::metadata(out.join("app/venv"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
