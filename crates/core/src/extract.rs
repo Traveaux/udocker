@@ -1,4 +1,4 @@
-//! Extraction des layers gzip+tar avec whiteouts OCI.
+//! Extraction des layers gzip/zstd+tar avec whiteouts OCI.
 //! Règles (compat udocker _apply_whiteouts) :
 //! - fichier `.wh.<nom>` → supprime `<nom>` (fichier ou arbre) puis supprime le marqueur.
 //! - fichier `.wh..wh..opq` dans un dir → rend ce dir opaque (vide le dir des contenus
@@ -9,6 +9,11 @@ use crate::errors::CoreError;
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+/// Magic gzip (RFC 1952).
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+/// Magic d'une frame zstd (RFC 8878).
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WhiteoutAction {
@@ -24,18 +29,26 @@ pub fn extract_gzip_layer(blob: &Path, dest: &Path) -> Result<(), CoreError> {
     extract_tar_stream(gz, dest)
 }
 
-/// Extrait un layer gzip **ou** tar non compressé (format udocker v1 local).
+/// Extrait un layer gzip, zstd ou tar brut (format udocker v1 local).
+///
+/// Le format est déduit du contenu (magic), pas du mediaType du manifeste :
+/// `LayerInfo` ne le conserve pas et les registres servent indifféremment
+/// `application/vnd.oci.image.layer.v1.tar+gzip` et `…tar+zstd`.
 pub fn extract_layer(blob: &Path, dest: &Path) -> Result<(), CoreError> {
-    use std::io::{BufReader, Read, Seek, SeekFrom};
+    use std::io::{BufReader, Seek, SeekFrom};
     std::fs::create_dir_all(dest)?;
     let mut file = std::fs::File::open(blob)?;
-    let mut magic = [0u8; 2];
+    let mut magic = [0u8; 4];
     let n = file.read(&mut magic)?;
     file.seek(SeekFrom::Start(0))?;
     let reader = BufReader::new(file);
-    if n == 2 && magic == [0x1f, 0x8b] {
+    if n >= 2 && magic[..2] == GZIP_MAGIC {
         let gz = flate2::read::GzDecoder::new(reader);
         extract_tar_stream(gz, dest)
+    } else if n >= 4 && magic == ZSTD_MAGIC {
+        let zstd = ruzstd::decoding::StreamingDecoder::new(reader)
+            .map_err(|e| CoreError::Io(format!("zstd {} : {e}", blob.display())))?;
+        extract_tar_stream(zstd, dest)
     } else {
         extract_tar_stream(reader, dest)
     }
@@ -279,6 +292,36 @@ mod tests {
         let out = dir.join("out");
         extract_layer(&blob, &out).unwrap();
         assert_eq!(std::fs::read(out.join("bin/tool2")).unwrap(), b"abc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zstd_layer_extracted() {
+        use ruzstd::encoding::{compress_to_vec, CompressionLevel};
+        let dir = std::env::temp_dir().join(format!("rudocker-zstdtest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut tar_bytes: Vec<u8> = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let mut h = tar::Header::new_gnu();
+            h.set_size(5);
+            h.set_mode(0o644);
+            h.set_cksum();
+            builder
+                .append_data(&mut h, "etc/hello", &b"salut"[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let blob = dir.join("layer.tar.zst");
+        std::fs::write(
+            &blob,
+            compress_to_vec(&tar_bytes[..], CompressionLevel::Fastest),
+        )
+        .unwrap();
+        let out = dir.join("out");
+        extract_layer(&blob, &out).unwrap();
+        assert_eq!(std::fs::read(out.join("etc/hello")).unwrap(), b"salut");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

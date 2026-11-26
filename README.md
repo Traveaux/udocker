@@ -78,6 +78,10 @@ Attach bidirectionnel (101/Upgrade, TTY brut), Logs, Stats, Events.
 volumes CRUD, networks list, `/auth` (accepté, sans compte),
 `containers/json` (all/limit/filtres), prune, exec.
 
+**Registry OCI** : auth Bearer (Docker Hub, ghcr, quay, miroirs type
+`mirror.gcr.io`), manifests multi-arch, couches `tar+gzip`, `tar+zstd` et tar
+brut (format déduit du magic, pas du mediaType), whiteouts/opaque, perms, liens.
+
 ## Migration depuis udocker 1.3.17 (Termux / Android)
 
 `rudocker migrate` importe un dépôt udocker 1.3.17 dans `~/.rudocker`.

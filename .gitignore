@@ -1,4 +1,5 @@
 /target/
+/target-aarch64/
 
 # Base d'état locale
 *.db

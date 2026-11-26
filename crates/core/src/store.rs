@@ -169,24 +169,10 @@ impl Store {
                     self.layers_dir().display()
                 )));
             }
-            if is_gzip(&blob) {
-                crate::extract::extract_gzip_layer(&blob, &dest)?;
-            } else {
-                crate::extract::extract_layer(&blob, &dest)?;
-            }
+            crate::extract::extract_layer(&blob, &dest)?;
         }
         Ok(dest)
     }
-}
-
-/// Vrai si le fichier commence par la magic gzip.
-fn is_gzip(path: &std::path::Path) -> bool {
-    use std::io::Read;
-    let mut magic = [0u8; 2];
-    std::fs::File::open(path)
-        .and_then(|mut f| f.read_exact(&mut magic))
-        .map(|_| magic == [0x1f, 0x8b])
-        .unwrap_or(false)
 }
 
 fn visit_json(dir: &std::path::Path, out: &mut Vec<StoredImage>) -> Result<(), CoreError> {

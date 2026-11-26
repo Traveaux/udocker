@@ -21,3 +21,4 @@ hex.workspace = true
 flate2.workspace = true
 tar.workspace = true
 dirs.workspace = true
+ruzstd = "0.9.1"

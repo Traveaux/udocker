@@ -68,7 +68,7 @@ where
     std::fs::create_dir_all(&rootfs)?;
     for layer in &resolved.layers {
         let blob = store.blob_path(&layer.digest);
-        crate::extract_gzip_layer(&blob, &rootfs)?;
+        crate::extract::extract_layer(&blob, &rootfs)?;
     }
     Ok(PulledImage {
         meta,
