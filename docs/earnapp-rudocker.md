@@ -2,7 +2,8 @@
 
 Depuis le 2026-11-03, EarnApp ne tourne plus dans la VM Debian : il est
 exécuté dans un conteneur **proot** géré par `rudocker`, avec autostart et
-redémarrage toutes les 8 h. La VM QEMU a été supprimée le même jour, après
+redémarrage toutes les 4 h (cron `crond` de Termux, lancé par Termux:Boot
+avec les services rudocker). La VM QEMU a été supprimée le même jour, après
 confirmation que le nouveau nœud était bien lié au compte EarnApp.
 
 ## 1. Pourquoi c'est possible
@@ -116,52 +117,52 @@ binaire du rootfs n'est qu'un artefact de l'installateur.
 
 ## 3. Supervision sans systemd
 
-`~/earnapp/bin/run.sh` :
+`~/earnapp/bin/run.sh` (version simple, **sans sous-processus ni `wait`**) :
 
 ```sh
 #!/bin/sh
-set -u
+# Supervision EarnApp simple : aucun process en arriere-plan, aucun
+# redirection vers /dev/null (ENOSYS sous proot), pas de wait/pipe.
+# Le cron rudocker redemarre le service toutes les 4 h ; ici on recupere
+# les crashes de l'invite (libuv epoll sous proot) en 10 s.
 APP=/opt/earnapp/earnapp
 while :; do
-  now=$(date +%s)
-  next=0
-  for h in 05 13 21; do
-    t=$(date -d "today ${h}:00" +%s)
-    [ "$t" -le "$now" ] && t=$(date -d "tomorrow ${h}:00" +%s)
-    if [ "$next" -eq 0 ] || [ "$t" -lt "$next" ]; then next=$t; fi
-  done
-  wait_s=$((next - now))
-  echo "[$(date -Is)] start (prochain restart planifie dans ${wait_s}s)"
-  nice -n 19 "$APP" run &
-  app=$!
-  (
-    sleep "$wait_s"
-    kill -TERM "$app" 2>/dev/null
-    sleep 30
-    kill -KILL "$app" 2>/dev/null
-  ) &
-  killer=$!
-  wait "$app"
+  echo "[$(date -Is)] start earnapp"
+  "$APP" run
   rc=$?
-  kill -TERM "$killer" 2>/dev/null
-  wait "$killer" 2>/dev/null
   echo "[$(date -Is)] arret rc=$rc, relance dans 10s"
   sleep 10
 done
 ```
 
-- redémarrage à **05:00, 13:00, 21:00** heure locale, comme l'ancien timer ;
-- un crash est relancé après 10 s ;
-- le `sleep` de fond envoie `TERM`, puis `KILL` après 30 s si EarnApp ignore
-  le signal ;
-- aucun cron ni systemd : la boucle est le processus supervisé.
+- le redémarrage planifié est désormais porté par **cron** (voir plus bas) ;
+- un crash est relancé après 10 s, ce qui compense l'assertion libuv
+  `uv__io_poll: Assertion 'no_epoll_wait == 0 || no_epoll_pwait == 0' failed`
+  (errno `ENOSYS` sur `epoll_wait`/`epoll_pwait` sous proot) ;
+- testé par `SIGTERM` sur l'invité : `arret rc=143`, puis `start earnapp`
+  10 s plus tard, superviseur intact.
 
-Ne pas utiliser `timeout` de coreutils ici : sous proot, quand EarnApp
-s'arrête (assertion libuv sur `epoll_pwait`), `timeout` échoue avec
-`Function not implemented` / `Pipe call failed` et **la boucle meurt**,
-laissant le nœud arrêté. La version shell ci-dessus utilise `wait` et un
-`sleep` de fond ; testée par `SIGTERM` : `arret rc=143` puis redémarrage
-après 10 s, sans tuer le superviseur.
+⚠️ **Ne pas réintroduire de sous-shell en arrière-plan** (`( sleep … ; kill … ) &`)
+ni de redirection `2>/dev/null` dans ce script : sous proot ils échouent avec
+`cannot create /dev/null: Function not implemented`, `Cannot fork` et
+`Pipe call failed`. Le superviseur mourait alors juste après le crash de
+l'invité, laissant le nœud **down pendant plusieurs heures** jusqu'au cron
+suivant, alors que `rudocker ps` affichait encore `running`. C'est la cause
+du « device down » signalé sur le dashboard officiel.
+
+### Cron (redémarrage toutes les 4 h)
+
+`cronie` installé via `pkg`, `crond -i` lancé au boot par
+`~/.termux/boot/rudocker-services` (avant `rudocker service start-all
+--autostart`) avec `termux-wake-lock`. Crontab :
+
+```
+0 */4 * * * /data/data/com.termux/files/home/earnapp-cron.sh >> /data/data/com.termux/files/home/earnapp-cron.log 2>&1
+```
+
+soit 00:00 / 04:00 / 08:00 / 12:00 / 16:00 / 20:00 heure locale.
+`~/earnapp-cron.sh` appelle `rudocker service restart earnapp` et journalise
+le PID dans `~/earnapp-cron.log`.
 
 Déclaration dans `~/.rudocker/services.yaml` :
 
