@@ -57,6 +57,7 @@ rudocker service start-all --autostart                 # au boot
 rudocker service stop-all
 rudocker service logs <nom> [-n N] [-f]
 rudocker service install-boot                          # autostart système
+rudocker service watchdog [--once]                     # relance les crashés
 ```
 
 `apply` est idempotent : rejouer le fichier met à jour la déclaration sans
@@ -118,12 +119,48 @@ le service continue. C'est la différence avec `nohup` :
 - rudocker : le CLI sort, `init` adopte le proot, **0 Ko de lanceur
   résident**.
 
+## Watchdog (redémarrage sur crash)
+
+Le CLI supervise des services **détachés** : rien ne surveille le processus
+après le lancement. `rudocker service watchdog` comble ce manque :
+
+```bash
+rudocker service watchdog --once          # une passe (depuis cron)
+rudocker service watchdog                 # boucle, --interval 60 s
+```
+
+Règles :
+
+- un service est considered mort quand **aucun proot ne tourne plus** sur
+  son rootfs (état réel, pas le SQLite) ;
+- la politique `restart:` du service décide de la reprise :
+  `always`, `unless-stopped`, `on-failed` (les autres sont ignorés) ;
+- un arrêt explicite (`rudocker service stop`) marque le conteneur `exited` :
+  il n'est **jamais** relancé, quelle que soit la politique — même
+  comportement que le démon ;
+- backoff exponentiel borné : 60 s, 120 s, 240 s, 480 s, puis 900 s
+  (`--backoff` / `--max-backoff`). Un service en crash-loop n'est donc pas
+  relancé en boucle serrée — indispensable quand la cause du crash est un
+  serveur distant indisponible ;
+- l'état du backoff est persisté dans `<racine>/watchdog.json`.
+
+En pratique (Termux, sans démon), on l'appelle depuis cron :
+
+```
+* * * * * $PREFIX/bin/rudocker service watchdog --once >> $HOME/rudocker-watchdog.log 2>&1
+```
+
+et le script `~/.termux/boot/rudocker-services` lance `crond -i` au boot.
+
 ## Limites
 
 - Le superviseur gère proot et bwrap ; les backends OCI (crun/runc) sont
   réservés au démon (`rudocker daemon`).
-- Pas de politique de restart automatique sur crash : `restart: always` est
-  enregistré mais l'application automatique reste à faire (le démon la
-  couvre).
+- La politique `restart:` est appliquée par `rudocker service watchdog`
+  (CLI) et par le démon. Elle repose sur la détection de crash : un service
+  dont le conteneur est mort mais que l'utilisateur a arrêté explicitement
+  n'est jamais relancé.
+- Un service qui crash-loop rapidly voit son backoff croître : le watchdog
+  privilégie la stabilité au silence, au prix d'un délai de reprise.
 - Les secrets vivent dans `~/.rudocker/services.yaml` : ce fichier ne doit
   jamais être versionné.

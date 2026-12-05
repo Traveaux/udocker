@@ -117,52 +117,104 @@ binaire du rootfs n'est qu'un artefact de l'installateur.
 
 ## 3. Supervision sans systemd
 
-`~/earnapp/bin/run.sh` (version simple, **sans sous-processus ni `wait`**) :
+`~/earnapp/bin/run.sh` (boucle **sans substitution de commandes**) :
 
 ```sh
 #!/bin/sh
-# Supervision EarnApp simple : aucun process en arriere-plan, aucun
-# redirection vers /dev/null (ENOSYS sous proot), pas de wait/pipe.
-# Le cron rudocker redemarre le service toutes les 4 h ; ici on recupere
-# les crashes de l'invite (libuv epoll sous proot) en 10 s.
-APP=/opt/earnapp/earnapp
-while :; do
-  echo "[$(date -Is)] start earnapp"
-  "$APP" run
-  rc=$?
-  echo "[$(date -Is)] arret rc=$rc, relance dans 10s"
-  sleep 10
+# Supervision EarnApp sous proot.
+#
+# Contraintes proot/Android : apres un crash du client, les appels pipe()
+# et fork() du shell renvoient ENOSYS ("Pipe call failed", "Cannot fork").
+# Toute substitution de commandes ($(date ...)) utilise un pipe : elle tue
+# donc le superviseur au premier crash, et le noeud reste hors ligne
+# jusqu'au cron suivant (plusieurs heures).
+#
+# D'ou une boucle minimaliste : pas de $( ), pas de redirection, pas de
+# sous-processus. Au-dela de 3 tentatives, le conteneur s'arrete et le
+# watchdog hote (cron, 1 min) reprend le relais avec un backoff.
+n=0
+while [ "$n" -lt 3 ]; do
+  n=$((n + 1))
+  date -Is
+  echo "start earnapp (essai $n)"
+  /opt/earnapp/earnapp run
+  sleep 30
 done
+echo "3 tentatives echouees : abandon, watchdog hote"
 ```
 
-- le redémarrage planifié est désormais porté par **cron** (voir plus bas) ;
-- un crash est relancé après 10 s, ce qui compense l'assertion libuv
-  `uv__io_poll: Assertion 'no_epoll_wait == 0 || no_epoll_pwait == 0' failed`
-  (errno `ENOSYS` sur `epoll_wait`/`epoll_pwait` sous proot) ;
-- testé par `SIGTERM` sur l'invité : `arret rc=143`, puis `start earnapp`
-  10 s plus tard, superviseur intact.
+- un crash est relancé après 30 s (chemin rapide, quand proot survit au
+  crash de l'invité) ;
+- après 3 échecs, le conteneur s'arrête proprement : c'est le **watchdog
+  hôte** qui décide de la reprise (backoff exponentiel) ;
+- testé par `kill -9` de l'invité : le superviseur reste vivant et l'invité
+  est relancé (`essai 2`) ;
+- l'assertion libuv `uv__io_poll: Assertion 'no_epoll_wait == 0 ||
+  no_epoll_pwait == 0' failed` (errno `ENOSYS` sur `epoll_wait`/`epoll_pwait`
+  sous proot) reste possible : c'est une incompatibilité proot/libuv, pas un
+  bug du superviseur.
 
-⚠️ **Ne pas réintroduire de sous-shell en arrière-plan** (`( sleep … ; kill … ) &`)
-ni de redirection `2>/dev/null` dans ce script : sous proot ils échouent avec
-`cannot create /dev/null: Function not implemented`, `Cannot fork` et
-`Pipe call failed`. Le superviseur mourait alors juste après le crash de
-l'invité, laissant le nœud **down pendant plusieurs heures** jusqu'au cron
-suivant, alors que `rudocker ps` affichait encore `running`. C'est la cause
-du « device down » signalé sur le dashboard officiel.
+⚠️ **Ne pas réintroduire de `$( )`, de sous-shell en arrière-plan**
+(`( sleep … ; kill … ) &`) ni de redirection `2>/dev/null` dans ce script :
+sous proot ils échouent avec `cannot create /dev/null: Function not
+implemented`, `Cannot fork` et `Pipe call failed`. Le superviseur mourait
+alors juste après le crash de l'invité, laissant le nœud **down pendant
+plusieurs heures** jusqu'au cron suivant, alors que `rudocker ps` affichait
+encore `running`. C'est la cause du « device down » signalé sur le dashboard
+officiel.
 
-### Cron (redémarrage toutes les 4 h)
+### Watchdog (cron, 1 min) — pas de redémarrage aveugle
 
-`cronie` installé via `pkg`, `crond -i` lancé au boot par
+❌ Un `rudocker service restart earnapp` toutes les 4 h est **contre-
+productif** : il coupe une session saine, et le redémarrage peut tomber sur
+l'assertion epoll, laissant le nœud hors ligne jusqu'au cron suivant (4 h
+observées le 03/12 : 00:00, 04:00, 08:00 et 12:00, chaque fois
+`Assertion … failed` puis `Pipe call failed`).
+
+✅ À la place, le watchdog **ne relance que les services réellement morts**,
+avec backoff exponentiel :
+
+```
+* * * * * $PREFIX/bin/rudocker service watchdog --once >> $HOME/rudocker-watchdog.log 2>&1
+```
+
+`cronie` est installé via `pkg`, `crond -i` est lancé au boot par
 `~/.termux/boot/rudocker-services` (avant `rudocker service start-all
---autostart`) avec `termux-wake-lock`. Crontab :
+--autostart`) avec `termux-wake-lock`.
 
-```
-0 */4 * * * /data/data/com.termux/files/home/earnapp-cron.sh >> /data/data/com.termux/files/home/earnapp-cron.log 2>&1
-```
+Le watchdog :
+- détecte un crash via l'état **réel** (le proot a disparu) et non via le
+  SQLite ;
+- respecte la politique `restart: unless-stopped` : un service arrêté
+  volontairement (`rudocker service stop`) n'est **jamais** relancé ;
+- applique un backoff 60 s → 120 s → 240 s → 480 s → 900 s : un service en
+  crash-loop n'est pas martelé (important quand le serveur distant est la
+  cause du crash).
 
-soit 00:00 / 04:00 / 08:00 / 12:00 / 16:00 / 20:00 heure locale.
-`~/earnapp-cron.sh` appelle `rudocker service restart earnapp` et journalise
-le PID dans `~/earnapp-cron.log`.
+### Diagnostic : pourquoi le nœud était « peu connecté » (03–05/12)
+
+Analyse du log `~/earnapp.log` (23 938 lignes) :
+
+| Symptôme | occurrences | Cause |
+|---|---|---|
+| `Handshake timeout` | 679 | la connexion WebSocket au peer-node n'aboutit pas |
+| `connect ETIMEDOUT 96.30.204.87:443` | 619 | le peer-node de secours (Vultr US) ne répond pas au SYN |
+| `Assertion … no_epoll_wait …` | 42 | crash libuv/proot au démarrage du client |
+| `Pipe call failed` | 44 | **le superviseur meurt** à chaque crash (cf. ci-dessus) |
+| `connect ECONNREFUSED 142.93.170.194:443` | — | le peer-node principal refuse la connexion |
+
+Les deux peer-nodes du client étaient **injoignables en même temps** depuis
+la box (le principal à 15 ms, `*.lum-sdk.io`, en `ECONNREFUSED` ; le
+secours à 110 ms, `96-30-204-87.choopa.net`, en `ETIMEDOUT`) : le client
+crashait, le superviseur mourait, et le nœud restait hors ligne jusqu'au
+cron suivant. Le 04/12, ce cycle s'est répété **886 fois** (~27 h de
+crash-loop) — d'où un tableau de bord quasi hors ligne.
+
+Quand la route est rétablie (TCP 443 en 200–500 ms, TLS 250 ms), le client
+se connecte normalement : le problème n'est pas la configuration du nœud mais
+la **robustesse de la supervision** face à un serveur distant indisponible.
+D'où les trois garde-fous ci-dessus : superviseur sans `$( )`, watchdog hôte
+avec backoff, et plus de redémarrage planifié aveugle.
 
 Déclaration dans `~/.rudocker/services.yaml` :
 

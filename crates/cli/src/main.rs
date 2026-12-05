@@ -273,6 +273,21 @@ enum ServiceAction {
     StopAll {},
     /// Installe l'autostart (Termux:Boot / systemd utilisateur).
     InstallBoot {},
+    /// Surveille les services et relance ceux qui ont crashé.
+    Watchdog {
+        /// Une seule passe (utile depuis cron).
+        #[arg(long)]
+        once: bool,
+        /// Intervalle entre deux passes en mode boucle (secondes).
+        #[arg(long, default_value_t = 60)]
+        interval: u64,
+        /// Backoff initial entre deux tentatives (secondes).
+        #[arg(long, default_value_t = supervisor::WD_BASE_BACKOFF)]
+        backoff: u64,
+        /// Backoff maximal entre deux tentatives (secondes).
+        #[arg(long, default_value_t = supervisor::WD_MAX_BACKOFF)]
+        max_backoff: u64,
+    },
     /// Affiche les logs d'un service.
     Logs {
         /// Nom du service.
@@ -1804,6 +1819,22 @@ async fn main() -> Result<()> {
             }
             ServiceAction::StopAll {} => supervisor::cmd_service_stop_all(&root, cli.json).await,
             ServiceAction::InstallBoot {} => supervisor::cmd_service_install_boot(&root, cli.json),
+            ServiceAction::Watchdog {
+                once,
+                interval,
+                backoff,
+                max_backoff,
+            } => {
+                supervisor::cmd_service_watchdog(
+                    &root,
+                    once,
+                    interval,
+                    backoff,
+                    max_backoff,
+                    cli.json,
+                )
+                .await
+            }
             ServiceAction::Logs { name, tail, follow } => {
                 supervisor::cmd_service_logs(&root, &name, tail, follow, cli.json).await
             }

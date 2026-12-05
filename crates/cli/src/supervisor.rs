@@ -594,6 +594,208 @@ fn describe(o: &ServiceOutcome) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// watchdog : redémarrage automatique sur crash
+// ---------------------------------------------------------------------------
+
+/// Backoff de base entre deux tentatives de redémarrage (secondes).
+pub(crate) const WD_BASE_BACKOFF: u64 = 60;
+/// Backoff maximal entre deux tentatives (secondes).
+pub(crate) const WD_MAX_BACKOFF: u64 = 900;
+/// Durée de vie minimale d'un service pour être considéré stable (secondes).
+const WD_STABLE_AFTER: i64 = 120;
+
+/// État persistant du watchdog : backoff par service.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct WatchdogState {
+    #[serde(default)]
+    services: BTreeMap<String, WatchdogEntry>,
+}
+
+/// Backoff courant d'un service.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct WatchdogEntry {
+    /// Crashs consécutifs.
+    failures: u32,
+    /// Dernière tentative de redémarrage (unix).
+    last_attempt: i64,
+}
+
+fn watchdog_state_path(root: &Path) -> PathBuf {
+    root.join("watchdog.json")
+}
+
+fn load_watchdog_state(root: &Path) -> WatchdogState {
+    std::fs::read_to_string(watchdog_state_path(root))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_watchdog_state(root: &Path, state: &WatchdogState) -> Result<()> {
+    let path = watchdog_state_path(root);
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(state)?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// Une politique de restart prend-elle en charge un crash ?
+fn policy_restarts_crash(policy: &str) -> bool {
+    matches!(
+        policy,
+        "always" | "unless-stopped" | "on-failed" | "on-failure"
+    )
+}
+
+/// Délai avant la prochaine tentative (backoff exponentiel borné).
+fn watchdog_delay(base: u64, max: u64, failures: u32) -> u64 {
+    let factor = 1u64 << failures.min(16);
+    base.saturating_mul(factor).min(max)
+}
+
+/// Décision du watchdog pour un service donné.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchdogDecision {
+    /// Ne pas toucher au service.
+    Skip,
+    /// Relancer le service.
+    Restart,
+}
+
+/// Décide s'il faut relancer un service dont le conteneur est mort.
+///
+/// Invariant : un arrêt explicite (`rudocker service stop`) marque le
+/// conteneur `exited` dans la base ; il n'est **jamais** relancé, quelle que
+/// soit la politique. Seul un crash (la base dit encore `running` alors que
+/// le proot a disparu) est repris en charge.
+fn watchdog_decision(
+    policy: &str,
+    db_status: &str,
+    failures: u32,
+    last_attempt: i64,
+    now: i64,
+    base: u64,
+    max: u64,
+) -> WatchdogDecision {
+    if db_status != "running" {
+        return WatchdogDecision::Skip;
+    }
+    if !policy_restarts_crash(policy) {
+        return WatchdogDecision::Skip;
+    }
+    let delay = watchdog_delay(base, max, failures) as i64;
+    if last_attempt != 0 && now - last_attempt < delay {
+        return WatchdogDecision::Skip; // Backoff : trop tôt pour retenter.
+    }
+    WatchdogDecision::Restart
+}
+
+/// Timestamp unix du champ `started_at` (RFC3339) d'un conteneur.
+fn started_at_unix(raw: &Option<String>) -> Option<i64> {
+    let s = raw.as_ref()?;
+    let dt = time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()?;
+    Some(dt.unix_timestamp())
+}
+
+/// Une passe de watchdog : relance les services crashés selon leur politique.
+async fn watchdog_pass(root: &Path, base: u64, max: u64) -> Result<Vec<serde_json::Value>> {
+    let conn = rudocker_state::open(root)?;
+    let mut state = load_watchdog_state(root);
+    let now = now_unix();
+    let mut actions = Vec::new();
+    for svc in rudocker_state::list_services(&conn)? {
+        let Ok(view) = service_view(root, &conn, &svc) else {
+            continue;
+        };
+        let rootfs = rudocker_core::container::container_rootfs(root, &view.cont.id);
+        if !rudocker_runtime::proot::pids_for_rootfs(&rootfs).is_empty() {
+            // Vivant : plus de backoff.
+            state.services.remove(&svc.name);
+            continue;
+        }
+        // Le conteneur est mort. Un arrêt explicite (`rudocker service stop`)
+        // le marque `exited` : on respecte l'intention de l'utilisateur.
+        // Seul un crash (la base dit encore `running`) est repris en charge.
+        let entry = state.services.get(&svc.name);
+        let failures = entry.map(|e| e.failures).unwrap_or(0);
+        let last_attempt = entry.map(|e| e.last_attempt).unwrap_or(0);
+        if watchdog_decision(
+            &view.exec.restart_policy,
+            &view.cont.status,
+            failures,
+            last_attempt,
+            now,
+            base,
+            max,
+        ) != WatchdogDecision::Restart
+        {
+            continue;
+        }
+        // Crash rapide (mort moins de WD_STABLE_AFTER après son démarrage) :
+        // on durcit le backoff pour ne pas marteler un serveur distant.
+        let quick = started_at_unix(&view.cont.started_at)
+            .map(|t| now - t < WD_STABLE_AFTER)
+            .unwrap_or(false);
+        let entry = state.services.entry(svc.name.clone()).or_default();
+        if quick {
+            entry.failures = entry.failures.saturating_add(1);
+        }
+        entry.last_attempt = now;
+        // Remise en route. Le conteneur est déjà mort : `start_one` suffit
+        // (l'anti-doublon vérifie qu'aucun proot ne tourne encore). En cas
+        // d'échec, le statut reste `running` : la passe suivante retentera
+        // après le backoff.
+        let outcome = start_one(root, &conn, &svc).await?;
+        let ok = matches!(outcome, ServiceOutcome::Started { .. });
+        if !ok {
+            entry.failures = entry.failures.saturating_add(1);
+        }
+        actions.push(serde_json::json!({
+            "service": svc.name,
+            "action": if ok { "restarted" } else { "failed" },
+            "outcome": outcome,
+            "failures": entry.failures,
+            "next_delay_s": watchdog_delay(base, max, entry.failures),
+        }));
+    }
+    save_watchdog_state(root, &state)?;
+    Ok(actions)
+}
+
+/// `rudocker service watchdog` : surveille les services et relance les crashés.
+///
+/// `--once` fait une seule passe (utile depuis cron) ; sans option, la
+/// commande boucle avec `--interval`. Le backoff est exponentiel et borné :
+/// un service qui crash-loope n'est pas relancé plus souvent qu'un service
+/// stable, ce qui évite de marteler un serveur distant (le cas EarnApp).
+pub(crate) async fn cmd_service_watchdog(
+    root: &Path,
+    once: bool,
+    interval: u64,
+    base_backoff: u64,
+    max_backoff: u64,
+    as_json: bool,
+) -> Result<()> {
+    loop {
+        let actions = watchdog_pass(root, base_backoff, max_backoff).await?;
+        if as_json {
+            emit_json(&serde_json::json!({"watchdog": actions}));
+        } else {
+            for a in &actions {
+                let name = a["service"].as_str().unwrap_or("?");
+                let action = a["action"].as_str().unwrap_or("?");
+                let failures = a["failures"].as_u64().unwrap_or(0);
+                println!("{name} : {action} (échecs consécutifs : {failures})");
+            }
+        }
+        if once {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(interval.max(1))).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // ls / status / logs
 // ---------------------------------------------------------------------------
 
@@ -990,6 +1192,109 @@ services:
         assert_eq!(exec.workdir, "/app");
         assert_eq!(exec.user, "root");
         assert_eq!(exec.restart_policy, "always");
+    }
+
+    #[test]
+    fn watchdog_backoff_croit_et_est_borne() {
+        // Premier crash : délai de base. Puis doublement jusqu'au plafond.
+        assert_eq!(watchdog_delay(60, 900, 0), 60);
+        assert_eq!(watchdog_delay(60, 900, 1), 120);
+        assert_eq!(watchdog_delay(60, 900, 2), 240);
+        assert_eq!(watchdog_delay(60, 900, 3), 480);
+        assert_eq!(watchdog_delay(60, 900, 4), 900);
+        // Plafond : pas de débordement même avec beaucoup d'échecs.
+        assert_eq!(watchdog_delay(60, 900, 30), 900);
+        assert_eq!(watchdog_delay(u64::MAX, u64::MAX, 16), u64::MAX);
+    }
+
+    #[test]
+    fn watchdog_politiques_de_restart() {
+        assert!(policy_restarts_crash("always"));
+        assert!(policy_restarts_crash("unless-stopped"));
+        assert!(policy_restarts_crash("on-failed"));
+        assert!(!policy_restarts_crash("no"));
+        assert!(!policy_restarts_crash(""));
+        assert!(!policy_restarts_crash("inconnu"));
+    }
+
+    #[test]
+    fn watchdog_arbitrage() {
+        let t = 1_000_000i64;
+        // Crash + politique adaptée : relance.
+        assert_eq!(
+            watchdog_decision("unless-stopped", "running", 0, 0, t, 60, 900),
+            WatchdogDecision::Restart
+        );
+        // Arrêt explicite : jamais de relance, même avec `always`.
+        assert_eq!(
+            watchdog_decision("unless-stopped", "exited", 0, 0, t, 60, 900),
+            WatchdogDecision::Skip
+        );
+        assert_eq!(
+            watchdog_decision("always", "exited", 0, 0, t, 60, 900),
+            WatchdogDecision::Skip
+        );
+        // Jamais démarré : rien à relancer.
+        assert_eq!(
+            watchdog_decision("always", "created", 0, 0, t, 60, 900),
+            WatchdogDecision::Skip
+        );
+        // Politique sans restart : rien à relancer.
+        assert_eq!(
+            watchdog_decision("no", "running", 0, 0, t, 60, 900),
+            WatchdogDecision::Skip
+        );
+        // Backoff : une tentative récente est différée.
+        assert_eq!(
+            watchdog_decision("unless-stopped", "running", 0, t - 10, t, 60, 900),
+            WatchdogDecision::Skip
+        );
+        // Backoff écoulé : nouvelle tentative.
+        assert_eq!(
+            watchdog_decision("unless-stopped", "running", 0, t - 61, t, 60, 900),
+            WatchdogDecision::Restart
+        );
+        // Backoff plus long après plusieurs échecs.
+        assert_eq!(
+            watchdog_decision("unless-stopped", "running", 3, t - 300, t, 60, 900),
+            WatchdogDecision::Skip
+        );
+        assert_eq!(
+            watchdog_decision("unless-stopped", "running", 3, t - 481, t, 60, 900),
+            WatchdogDecision::Restart
+        );
+    }
+
+    #[test]
+    fn watchdog_lit_started_at_rfc3339() {
+        let raw = Some("2026-12-05T15:00:00Z".to_string());
+        let ts = started_at_unix(&raw).expect("timestamp");
+        assert_eq!(ts, 1_796_482_800);
+        assert!(started_at_unix(&None).is_none());
+        assert!(started_at_unix(&Some("pas une date".to_string())).is_none());
+    }
+
+    #[test]
+    fn watchdog_etat_persistent() {
+        let root = std::env::temp_dir().join(format!("rudocker-wd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state = WatchdogState::default();
+        state.services.insert(
+            "earnapp".to_string(),
+            WatchdogEntry {
+                failures: 3,
+                last_attempt: 1_766_937_600,
+            },
+        );
+        save_watchdog_state(&root, &state).unwrap();
+        let loaded = load_watchdog_state(&root);
+        assert_eq!(loaded.services["earnapp"].failures, 3);
+        assert_eq!(loaded.services["earnapp"].last_attempt, 1_766_937_600);
+        // Un fichier corrompu ne doit pas empêcher le watchdog de tourner.
+        std::fs::write(watchdog_state_path(&root), b"{pas du json").unwrap();
+        assert!(load_watchdog_state(&root).services.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
