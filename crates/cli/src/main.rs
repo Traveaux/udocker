@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 mod build_cmd;
 mod compose_cmd;
+mod logrotate;
 mod migrate_cmd;
 mod supervisor;
 

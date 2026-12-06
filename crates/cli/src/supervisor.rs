@@ -707,6 +707,21 @@ async fn watchdog_pass(root: &Path, base: u64, max: u64) -> Result<Vec<serde_jso
         let Ok(view) = service_view(root, &conn, &svc) else {
             continue;
         };
+        // Rotation des logs : le watchdog passe une fois par minute, c'est
+        // le rythme qui borne la taille des logs d'un service bavard sans
+        // redémarrer le service (copytruncate : le descripteur O_APPEND du
+        // processus reste valide).
+        match crate::logrotate::rotate_if_needed(&view.log, crate::logrotate::max_bytes_from_env())
+        {
+            Ok(Some(size)) => eprintln!(
+                "{} : log archivé ({} octets → {})",
+                svc.name,
+                size,
+                view.log.display()
+            ),
+            Ok(None) => {}
+            Err(e) => eprintln!("[warn] rotation du log de {} : {e:#}", svc.name),
+        }
         let rootfs = rudocker_core::container::container_rootfs(root, &view.cont.id);
         if !rudocker_runtime::proot::pids_for_rootfs(&rootfs).is_empty() {
             // Vivant : plus de backoff.
@@ -1030,6 +1045,14 @@ async fn spawn_service(root: &Path, view: &ServiceView) -> Result<(u32, String)>
     // Log : création si absent, append sinon.
     if let Some(parent) = view.log.parent() {
         std::fs::create_dir_all(parent)?;
+    }
+    // Rotation avant ouverture : un log hérité trop volumineux est archivé
+    // dans `<log>.1` au lieu de grossir indéfiniment. Une erreur de rotation
+    // ne doit pas empêcher le service de démarrer.
+    if let Err(e) =
+        crate::logrotate::rotate_if_needed(&view.log, crate::logrotate::max_bytes_from_env())
+    {
+        eprintln!("[warn] rotation du log {} : {e:#}", view.log.display());
     }
     let log_file = std::fs::OpenOptions::new()
         .create(true)

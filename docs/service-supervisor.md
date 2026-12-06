@@ -152,6 +152,36 @@ En pratique (Termux, sans démon), on l'appelle depuis cron :
 
 et le script `~/.termux/boot/rudocker-services` lance `crond -i` au boot.
 
+## Rotation des logs
+
+Un service bavard remplit vite le disque : sur un téléphone Android, le
+stockage est partagé avec les autres applications. Le client `earnfm` avait
+ainsi produit **244 Mio de log en 11 jours** avant d'être supprimé.
+
+Le superviseur borne donc la taille des logs :
+
+- limite par défaut : **10 Mio** par service, surchargeable par
+  `RUDOCKER_LOG_MAX_BYTES` (`512K`, `10M`, `1G` ou un nombre d'octets) ;
+- rotation de type *copytruncate* : le contenu courant est copié dans
+  `<log>.1`, puis le log est tronqué à zéro. **Une seule** génération
+  précédente est conservée (le disque reste borné à ~2× la limite) ;
+- le service **n'est pas redémarré** : le log est ouvert en `O_APPEND`, donc
+  la troncature repositionne les écritures suivantes en fin de fichier et le
+  processus continue d'écrire dans le log courant. Un renommage aurait
+  laissé le service écrire dans l'ancien fichier jusqu'au prochain
+  démarrage ;
+- la rotation a lieu au démarrage du service **et** à chaque passe du
+  watchdog (une fois par minute en pratique).
+
+```bash
+# Forcer la limite à 2 Mio pour tous les services
+RUDOCKER_LOG_MAX_BYTES=2M rudocker service watchdog --once
+```
+
+> Les archives `.1` ne sont pas purgées automatiquement : elles sont
+> écrasées à la rotation suivante. Surveillez `du -sh ~/.*.log*` si un
+> service produit beaucoup.
+
 ## Limites
 
 - Le superviseur gère proot et bwrap ; les backends OCI (crun/runc) sont
