@@ -237,6 +237,7 @@ Déclaration dans `~/.rudocker/services.yaml` :
     backend: "proot"
     autostart: true
     restart: "unless-stopped"
+    max_fds: 256
 ```
 
 Application :
@@ -246,6 +247,53 @@ rudocker service apply -f ~/.rudocker/services.yaml
 rudocker service start earnapp
 rudocker service logs earnapp -f
 ```
+
+### Diagnostic : « pas connecté toute la journée » (09/12) — vivant mais déconnecté
+
+Le 09/12, le tableau de bord annonçait le nœud « pas connecté toute la
+journée » alors que le processus tournait depuis 4 jours **sans le moindre
+crash** (log `~/earnapp.log` figé au 05/12 18:26, watchdog jamais
+déclenché). Le processus était vivant, mais le nœud ne l'était plus.
+
+Deux mesures ont départagé les hypothèses :
+
+| Mesure | Valeur | Lecture |
+|---|---|---|
+| `~/earnapp/etc/oldcid` (id de connexion) | figé au **08/12 15:33** | plus aucune connexion réussie depuis ~29 h |
+| descripteurs ouverts (`/proc/<pid>/fd`) | **11 208** (limite 32 768) | fuite de sockets : le client accumule sans jamais fermer |
+| Termux dans `top-app`, `oom_score_adj=0` | — | Android ne bridait pas le processus |
+| peer-nodes TCP 443 + TLS | OK | le réseau n'était pas en cause |
+
+Le client **fuyait ses descripteurs** : il restait en vie, le watchdog ne
+voyait que des processus morts, donc rien ne le relançait. Le nœud est
+resté hors ligne jusqu'au redémarrage manuel (09/12 20:52), après lequel
+`oldcid` a changé (nouvelle session `ls6c7p443…`) et le compteur de
+descripteurs est retombé à 28.
+
+Deux corrections ont été apportées :
+
+1. **Le watchdog détecte désormais les services dégradés** : un service
+   vivant qui dépasse `max_fds` descripteurs ouverts est arrêté et
+   redémarré (backoff exponentiel appliqué, comme pour un crash). Sans
+   cela, le client redevenait « déconnecté » en quelques heures et le
+   nœud restait hors ligne jusqu'à une intervention manuelle.
+
+   ```yaml
+     earnapp:
+       max_fds: 256        # sain : 28 ; dégradé observé : 11 228
+   ```
+
+   Le seuil est **par service** : Nextcloud (Apache, 12 processus) plafonne
+   à 123 descripteurs, le seuil commun de 256 serait trop juste.
+
+2. **Le client crashait sur l'assertion epoll de libuv** au moment de
+   l'arrêt (`uv__io_poll: Assertion no_epoll_wait == 0 || no_epoll_pwait
+   == 0`) : c'est un problème connu libuv/proot sur Android, sans contournement
+   côté superviseur. Le redémarrage reste nécessaire, d'où le watchdog.
+
+> La cause racine de la fuite (bogue du client EarnApp 1.665.73) n'est pas
+> corrigée : le watchdog limite les dégâts, il ne les empêche pas. Une mise
+> à jour du client est à envisager.
 
 ## 4. Nouveau nœud
 
@@ -330,9 +378,14 @@ Après la correction du superviseur (2026-12-05 18:26) :
 | `Pipe call failed` | 44 | **0** |
 | Redémarrages | cron aveugle toutes les 4 h | 1 (manuel, le 05/12) |
 
-Le processus `earnapp run` tourne sans interruption depuis le 2026-12-05
-18:26 (PID inchangé, `brd_sdk3.log` alimenté en continu). Le watchdog n'a
-eu aucune reprise à faire : `~/.rudocker/watchdog.json` est vide.
+Le processus `earnapp run` tournait sans interruption depuis le 2026-12-05
+18:26 (PID inchangé, `brd_sdk3.log` alimenté en continu) et le watchdog
+n'avait eu aucune reprise à faire : `~/.rudocker/watchdog.json` était vide.
+
+> **Réserve importante** : « sans crash » ne veut pas dire « connecté ». Le
+> 09/12, le client vivait mais avait perdu sa connexion (voir § 3). Le
+> watchdog ne voyait que les processus morts. C'est ce qui a motivé la
+> détection des services dégradés (`max_fds`).
 
 Les logs de service sont désormais bornés (rotation *copytruncate*, 10 Mio
 par défaut, voir [service-supervisor.md](service-supervisor.md#rotation-des-logs)) :
