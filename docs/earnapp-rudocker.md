@@ -319,7 +319,26 @@ n'est plus utilisé. Le nœud actif est `sdk-node-0e8787a375ec413091d0d2d3f998db
 L'ancien nœud non enregistré `sdk-node-9201…` n'existe que dans
 `~/earnapp/etc.old`.
 
-## 8. Limites
+## 8. Bilan de stabilité (2026-12-09)
+
+Après la correction du superviseur (2026-12-05 18:26) :
+
+| Indicateur | Avant | Après (4 jours) |
+|---|---|---|
+| Crashs `Assertion` epoll | jusqu'à 886/jour | **0** |
+| `Handshake timeout` | 679 | **0** |
+| `Pipe call failed` | 44 | **0** |
+| Redémarrages | cron aveugle toutes les 4 h | 1 (manuel, le 05/12) |
+
+Le processus `earnapp run` tourne sans interruption depuis le 2026-12-05
+18:26 (PID inchangé, `brd_sdk3.log` alimenté en continu). Le watchdog n'a
+eu aucune reprise à faire : `~/.rudocker/watchdog.json` est vide.
+
+Les logs de service sont désormais bornés (rotation *copytruncate*, 10 Mio
+par défaut, voir [service-supervisor.md](service-supervisor.md#rotation-des-logs)) :
+c'est ce qui manquait pour un fonctionnement 24/7 sur un stockage partagé.
+
+## 9. Limites
 
 - **Pas de cgroups** : le proot backend ne peut pas appliquer `CPUQuota` /
   `MemoryMax`. Seul `nice -n 19` est utilisé, comme pour les autres services.
