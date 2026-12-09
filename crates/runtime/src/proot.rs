@@ -127,10 +127,11 @@ pub fn child_pids(pid: u32) -> Vec<u32> {
         let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
             continue;
         };
-        // champ 4 = ppid (après le nom entre parenthèses).
+        // /proc/<pid>/stat : « pid (comm) state ppid … ». Après le nom
+        // entre parenthèses, le 1er champ est l'état, le 2e le ppid.
         if let Some(ppid) = stat
             .rsplit_once(") ")
-            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .and_then(|(_, rest)| rest.split_whitespace().nth(1))
             .and_then(|v| v.parse::<u32>().ok())
         {
             if ppid == pid {
@@ -522,6 +523,25 @@ impl ProotBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trouve_les_enfants_directs() {
+        // Un enfant réel doit apparaître dans la liste des enfants.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let children = child_pids(std::process::id());
+        assert!(
+            children.contains(&pid),
+            "l'enfant {pid} est absent de {children:?}"
+        );
+        // Un PID sans enfant ne renvoie rien.
+        assert!(child_pids(u32::MAX).is_empty());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 
     #[test]
     fn compte_les_descripteurs_du_processus_et_de_ses_enfants() {
