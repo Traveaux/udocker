@@ -144,6 +144,33 @@ pub fn child_pids(pid: u32) -> Vec<u32> {
     out
 }
 
+/// Nombre de descripteurs ouverts par `pid` (0 si le processus a disparu).
+pub fn open_fds(pid: u32) -> u64 {
+    std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .map(|entries| entries.flatten().count() as u64)
+        .unwrap_or(0)
+}
+
+/// Nombre de descripteurs ouverts par un processus **et tous ses descendants**.
+///
+/// Signal de santé : un client qui fuit ses descripteurs (sockets jamais
+/// fermées) reste vivant mais cesse de faire son travail. Sur Android, le
+/// processus ne voit que ses propres descendants (`/proc/<pid>/fd`).
+pub fn fd_count_tree(pid: u32) -> u64 {
+    let mut seen: Vec<u32> = Vec::new();
+    let mut stack = vec![pid];
+    let mut total = 0u64;
+    while let Some(p) = stack.pop() {
+        if seen.contains(&p) {
+            continue;
+        }
+        seen.push(p);
+        total += open_fds(p);
+        stack.extend(child_pids(p));
+    }
+    total
+}
+
 /// Envoie un signal à un PID. Retourne false si le processus n'existe plus.
 pub fn signal_pid(pid: u32, signal: i32) -> bool {
     #[cfg(unix)]
@@ -495,6 +522,17 @@ impl ProotBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compte_les_descripteurs_du_processus_et_de_ses_enfants() {
+        let pid = std::process::id();
+        let own = open_fds(pid);
+        assert!(own > 0, "le processus courant a au moins un descripteur");
+        // L'arbre contient au moins les descripteurs du processus lui-même.
+        assert!(fd_count_tree(pid) >= own);
+        // Un PID inexistant ne compte rien (pas de panique).
+        assert_eq!(fd_count_tree(u32::MAX), 0);
+    }
 
     #[test]
     fn argv_contains_r_binds_workdir() {

@@ -43,7 +43,7 @@ services:
 Champs : `container` (conteneur existant), `image` (création depuis une
 image locale), `clone_from` (instance isolée), `command`, `environment`
 (mapping ou liste `KEY=VAL`), `volumes` (`hote:conteneur`), `workdir`,
-`user`, `log`, `backend`, `autostart`, `restart`.
+`user`, `log`, `backend`, `autostart`, `restart`, `max_fds`.
 
 ## Commandes
 
@@ -151,6 +151,45 @@ En pratique (Termux, sans démon), on l'appelle depuis cron :
 ```
 
 et le script `~/.termux/boot/rudocker-services` lance `crond -i` au boot.
+
+## Détection d'un service « vivant mais dégradé »
+
+Le watchdog détecte un **processus mort**. Mais un client peut rester vivant
+et ne plus faire son travail : c'est ce qu'a fait EarnApp sur le téléphone.
+Le client fuyait ses descripteurs (sockets jamais fermées) : le processus
+restait en vie, le watchdog ne voyait rien, et le tableau de bord EarnApp
+annonçait un nœud hors ligne pendant ~29 heures. Le fichier d'identifiant de
+connexion (`oldcid`) n'avait pas bougé depuis 29 h, preuve que le client
+n'était plus connecté.
+
+Le champ `max_fds` (par service) donne au watchdog un second signal :
+
+```yaml
+services:
+  earnapp:
+    container: "earnapp"
+    max_fds: 256          # 0 ou absent = pas de limite
+```
+
+- le watchdog compte les descripteurs ouverts du processus invité **et de ses
+  descendants** (`/proc/<pid>/fd`) ;
+- au-delà du seuil, le service est classé **dégradé** : il est arrêté puis
+  redémarré (un client qui fuit ses descripteurs ne récupère jamais seul) ;
+- le backoff s'applique comme pour un crash : la suite des tentatives est
+  espacée (60 s, 120 s, 240 s…), donc un seuil mal choisi ne provoque pas un
+  redémarrage en boucle ;
+- un service explicitement arrêté (`rudocker service stop`) n'est jamais
+  relancé, même s'il dépasse le seuil.
+
+Le seuil est **par service** et non global : un serveur web légitime peut
+ouvrir beaucoup de descripteurs (Nextcloud avec ses processus Apache), alors
+qu'un client Node.js en ouvre quelques dizaines en bon état. Mesures de
+référence sur le téléphone : 15 à 123 descripteurs pour les services sains,
+28 pour EarnApp, 11 228 pour EarnApp dégradé.
+
+```bash
+rudocker service ls --json | jq '.[] | {name, fds, max_fds}'
+```
 
 ## Rotation des logs
 

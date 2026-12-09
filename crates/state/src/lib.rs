@@ -71,6 +71,7 @@ pub fn open(root: &std::path::Path) -> Result<Connection, StateError> {
         "ALTER TABLE containers ADD COLUMN log_path TEXT",
         "ALTER TABLE containers ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}'",
         "ALTER TABLE containers ADD COLUMN restart_policy TEXT NOT NULL DEFAULT 'no'",
+        "ALTER TABLE services ADD COLUMN max_fds INTEGER",
     ] {
         let _ = conn.execute_batch(ddl); // ignore si colonne déjà là
     }
@@ -253,6 +254,20 @@ pub fn set_exited(conn: &Connection, id: &str, exit_code: i32) -> Result<(), Sta
     Ok(())
 }
 
+/// Marque le conteneur comme « devant tourner » sans PID connu.
+///
+/// Utilisé quand un redémarrage supervisé échoue : le conteneur reste
+/// dans l'état `running`, donc le watchdog le considère comme un crash et
+/// retente au prochain passage (au lieu de le prendre pour un arrêt
+/// explicite de l'utilisateur).
+pub fn mark_expected_running(conn: &Connection, id: &str) -> Result<(), StateError> {
+    conn.execute(
+        "UPDATE containers SET status='running', pid=NULL, exit_code=NULL WHERE id=?1",
+        params![id],
+    )?;
+    Ok(())
+}
+
 /// Politique de restart (no|always|unless-stopped|on-failed[:n]).
 pub fn set_restart_policy(conn: &Connection, id: &str, policy: &str) -> Result<(), StateError> {
     conn.execute(
@@ -281,6 +296,12 @@ pub struct ServiceRow {
     pub config_json: String,
     pub log_path: Option<String>,
     pub autostart: bool,
+    /// Nombre maximal de descripteurs ouverts toléré (0 = pas de limite).
+    ///
+    /// Le watchdog redémarre un service vivant qui dépasse ce seuil : un
+    /// client qui fuit ses descripteurs reste vivant mais ne fait plus son
+    /// travail (le nœud paraît hors ligne alors que le processus tourne).
+    pub max_fds: Option<u64>,
     pub created_at: i64,
 }
 
@@ -290,9 +311,10 @@ pub struct NewService<'a> {
     pub config_json: &'a str,
     pub log_path: Option<&'a str>,
     pub autostart: bool,
+    pub max_fds: Option<u64>,
 }
 
-const SERVICE_COLS: &str = "name, container, config_json, log_path, autostart, created_at";
+const SERVICE_COLS: &str = "name, container, config_json, log_path, autostart, max_fds, created_at";
 
 fn service_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<ServiceRow> {
     Ok(ServiceRow {
@@ -301,26 +323,29 @@ fn service_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<ServiceRow> {
         config_json: r.get(2)?,
         log_path: r.get(3)?,
         autostart: r.get::<_, i64>(4)? != 0,
-        created_at: r.get(5)?,
+        max_fds: r.get::<_, Option<i64>>(5)?.map(|v| v.max(0) as u64),
+        created_at: r.get(6)?,
     })
 }
 
 /// Crée ou met à jour un service (idempotent sur le nom).
 pub fn upsert_service(conn: &Connection, s: NewService<'_>) -> Result<(), StateError> {
     conn.execute(
-        "INSERT INTO services (name, container, config_json, log_path, autostart, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        "INSERT INTO services (name, container, config_json, log_path, autostart, max_fds, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(name) DO UPDATE SET
             container=excluded.container,
             config_json=excluded.config_json,
             log_path=excluded.log_path,
-            autostart=excluded.autostart",
+            autostart=excluded.autostart,
+            max_fds=excluded.max_fds",
         params![
             s.name,
             s.container,
             s.config_json,
             s.log_path,
             i64::from(s.autostart),
+            s.max_fds.map(|v| v as i64),
             unix_now()
         ],
     )?;

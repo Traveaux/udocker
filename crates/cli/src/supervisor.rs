@@ -75,6 +75,12 @@ pub struct ServiceSpec {
     pub autostart: bool,
     /// Politique de restart (`no`, `always`, `unless-stopped`, `on-failed`).
     pub restart: Option<String>,
+    /// Nombre maximal de descripteurs ouverts tolérés par le service.
+    ///
+    /// Au-delà, le watchdog considère le service « vivant mais dégradé » et
+    /// le redémarre : un client qui fuit ses descripteurs (sockets jamais
+    /// fermées) reste en vie mais cesse de faire son travail.
+    pub max_fds: Option<u64>,
     /// Backend (`proot` par défaut).
     pub backend: Option<String>,
 }
@@ -166,12 +172,13 @@ pub(crate) fn cmd_service_apply(root: &Path, file: &Path, as_json: bool) -> Resu
                 config_json: &config_json,
                 log_path: Some(&log),
                 autostart: spec.autostart,
+                max_fds: spec.max_fds,
             },
         )?;
         applied.push(serde_json::json!({
             "service": name, "container": cont.id,
             "container_name": cont.name, "autostart": spec.autostart,
-            "log": log,
+            "log": log, "max_fds": spec.max_fds,
         }));
     }
     if as_json {
@@ -604,6 +611,28 @@ pub(crate) const WD_MAX_BACKOFF: u64 = 900;
 /// Durée de vie minimale d'un service pour être considéré stable (secondes).
 const WD_STABLE_AFTER: i64 = 120;
 
+/// État de santé d'un service observé par le watchdog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceHealth {
+    /// Vivant et dans des bornes acceptables.
+    Healthy,
+    /// Le processus a disparu.
+    Dead,
+    /// Vivant mais pathologique (fuite de descripteurs).
+    Degraded,
+}
+
+/// Classe l'état de santé d'un service à partir de l'observation terrain.
+fn service_health(live: &[u32], fds: u64, max_fds: u64) -> ServiceHealth {
+    if live.is_empty() {
+        return ServiceHealth::Dead;
+    }
+    if max_fds > 0 && fds > max_fds {
+        return ServiceHealth::Degraded;
+    }
+    ServiceHealth::Healthy
+}
+
 /// État persistant du watchdog : backoff par service.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct WatchdogState {
@@ -723,14 +752,23 @@ async fn watchdog_pass(root: &Path, base: u64, max: u64) -> Result<Vec<serde_jso
             Err(e) => eprintln!("[warn] rotation du log de {} : {e:#}", svc.name),
         }
         let rootfs = rudocker_core::container::container_rootfs(root, &view.cont.id);
-        if !rudocker_runtime::proot::pids_for_rootfs(&rootfs).is_empty() {
-            // Vivant : plus de backoff.
+        let live = rudocker_runtime::proot::pids_for_rootfs(&rootfs);
+        // Descripteurs ouverts par le service (processus invité + enfants).
+        let fds = if live.is_empty() {
+            0
+        } else {
+            rudocker_runtime::proot::fd_count_tree(live[0])
+        };
+        let health = service_health(&live, fds, svc.max_fds.unwrap_or(0));
+        if health == ServiceHealth::Healthy {
+            // Vivant et sain : plus de backoff.
             state.services.remove(&svc.name);
             continue;
         }
-        // Le conteneur est mort. Un arrêt explicite (`rudocker service stop`)
-        // le marque `exited` : on respecte l'intention de l'utilisateur.
-        // Seul un crash (la base dit encore `running`) est repris en charge.
+        // Le conteneur est mort, ou vivant mais dégradé. Un arrêt explicite
+        // (`rudocker service stop`) le marque `exited` : on respecte
+        // l'intention de l'utilisateur. Seul un crash (la base dit encore
+        // `running`) est repris en charge.
         let entry = state.services.get(&svc.name);
         let failures = entry.map(|e| e.failures).unwrap_or(0);
         let last_attempt = entry.map(|e| e.last_attempt).unwrap_or(0);
@@ -752,7 +790,9 @@ async fn watchdog_pass(root: &Path, base: u64, max: u64) -> Result<Vec<serde_jso
             .map(|t| now - t < WD_STABLE_AFTER)
             .unwrap_or(false);
         let entry = state.services.entry(svc.name.clone()).or_default();
-        if quick {
+        if quick || health == ServiceHealth::Degraded {
+            // Un service dégradé est un échec à part entière : le backoff
+            // doit croître, sinon on le redémarre toutes les 60 s.
             entry.failures = entry.failures.saturating_add(1);
         }
         entry.last_attempt = now;
@@ -760,7 +800,21 @@ async fn watchdog_pass(root: &Path, base: u64, max: u64) -> Result<Vec<serde_jso
         // (l'anti-doublon vérifie qu'aucun proot ne tourne encore). En cas
         // d'échec, le statut reste `running` : la passe suivante retentera
         // après le backoff.
-        let outcome = start_one(root, &conn, &svc).await?;
+        let outcome = if health == ServiceHealth::Degraded {
+            // Vivant mais pathologique : on l'arrête pour repartir d'un
+            // processus neuf (le client qui fuit ses descripteurs ne
+            // récupère jamais seul).
+            let _ = stop_one(root, &conn, &svc).await?;
+            let started = start_one(root, &conn, &svc).await?;
+            if !matches!(started, ServiceOutcome::Started { .. }) {
+                // `stop_one` a marqué le conteneur `exited` : on remet
+                // l'état `running` pour que la passe suivante retente.
+                rudocker_state::mark_expected_running(&conn, &view.cont.id)?;
+            }
+            started
+        } else {
+            start_one(root, &conn, &svc).await?
+        };
         let ok = matches!(outcome, ServiceOutcome::Started { .. });
         if !ok {
             entry.failures = entry.failures.saturating_add(1);
@@ -768,6 +822,12 @@ async fn watchdog_pass(root: &Path, base: u64, max: u64) -> Result<Vec<serde_jso
         actions.push(serde_json::json!({
             "service": svc.name,
             "action": if ok { "restarted" } else { "failed" },
+            "reason": match health {
+                ServiceHealth::Dead => "crash",
+                ServiceHealth::Degraded => "fd_leak",
+                ServiceHealth::Healthy => "healthy",
+            },
+            "fds": fds,
             "outcome": outcome,
             "failures": entry.failures,
             "next_delay_s": watchdog_delay(base, max, entry.failures),
@@ -800,7 +860,16 @@ pub(crate) async fn cmd_service_watchdog(
                 let name = a["service"].as_str().unwrap_or("?");
                 let action = a["action"].as_str().unwrap_or("?");
                 let failures = a["failures"].as_u64().unwrap_or(0);
-                println!("{name} : {action} (échecs consécutifs : {failures})");
+                let reason = a["reason"].as_str().unwrap_or("crash");
+                let fds = a["fds"].as_u64().unwrap_or(0);
+                if reason == "fd_leak" {
+                    println!(
+                        "{name} : {action} (dégradé : {fds} descripteurs ouverts, \
+                         échecs consécutifs : {failures})"
+                    );
+                } else {
+                    println!("{name} : {action} (échecs consécutifs : {failures})");
+                }
             }
         }
         if once {
@@ -833,6 +902,12 @@ pub(crate) fn cmd_service_ls(root: &Path, as_json: bool) -> Result<()> {
             "pids": live,
             "autostart": svc.autostart,
             "log": svc.log_path,
+            "max_fds": svc.max_fds,
+            "fds": if live.is_empty() {
+                0
+            } else {
+                rudocker_runtime::proot::fd_count_tree(live[0])
+            },
         }));
     }
     if as_json {
@@ -1286,6 +1361,20 @@ services:
             watchdog_decision("unless-stopped", "running", 3, t - 481, t, 60, 900),
             WatchdogDecision::Restart
         );
+    }
+
+    #[test]
+    fn watchdog_detecte_service_vivant_mais_degrade() {
+        // Vivant, sous le seuil : sain.
+        assert_eq!(service_health(&[123], 42, 512), ServiceHealth::Healthy);
+        // Aucun processus : mort.
+        assert_eq!(service_health(&[], 0, 512), ServiceHealth::Dead);
+        // Vivant mais trop de descripteurs : dégradé (fuite).
+        assert_eq!(service_health(&[123], 11_208, 512), ServiceHealth::Degraded);
+        // Seuil désactivé (0) : jamais de faux positif.
+        assert_eq!(service_health(&[123], 11_208, 0), ServiceHealth::Healthy);
+        // Exactement au seuil : encore sain.
+        assert_eq!(service_health(&[123], 512, 512), ServiceHealth::Healthy);
     }
 
     #[test]

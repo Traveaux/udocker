@@ -20,6 +20,9 @@ services:
     backend: "proot"
     autostart: true
     restart: "unless-stopped"
+    # Nombre maximal de descripteurs ouverts tolérés. Au-delà, le watchdog
+    # considère le service dégradé et le redémarre (fuite de sockets).
+    max_fds: 512
 
   # Conteneur existant, démarré par rudocker.
   mindustry:
