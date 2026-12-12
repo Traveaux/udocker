@@ -610,6 +610,13 @@ pub(crate) const WD_BASE_BACKOFF: u64 = 60;
 pub(crate) const WD_MAX_BACKOFF: u64 = 900;
 /// Durée de vie minimale d'un service pour être considéré stable (secondes).
 const WD_STABLE_AFTER: i64 = 120;
+/// Passes consécutives au-dessus de `max_fds` avant de conclure à une fuite.
+///
+/// Une rafale de trafic ouvre légitimement plusieurs sockets pendant quelques
+/// secondes (mesuré : 14 sockets ≈ 41 descripteurs pour EarnApp, contre 4 à 7
+/// au repos). Exiger deux passes sépare ce pic transitoire d'une fuite qui,
+/// elle, ne redescend jamais.
+const WD_DEGRADED_PASSES: u32 = 2;
 
 /// État de santé d'un service observé par le watchdog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -633,6 +640,19 @@ fn service_health(live: &[u32], fds: u64, max_fds: u64) -> ServiceHealth {
     ServiceHealth::Healthy
 }
 
+/// Compteur de passes dégradées : renvoie `true` quand la fuite est confirmée.
+///
+/// Toute observation non dégradée remet le compteur à zéro : un pic isolé de
+/// descripteurs (rafale de trafic) ne doit jamais déclencher de redémarrage.
+fn track_degraded(streak: &mut u32, health: ServiceHealth) -> bool {
+    if health != ServiceHealth::Degraded {
+        *streak = 0;
+        return false;
+    }
+    *streak = streak.saturating_add(1);
+    *streak >= WD_DEGRADED_PASSES
+}
+
 /// État persistant du watchdog : backoff par service.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct WatchdogState {
@@ -647,6 +667,9 @@ struct WatchdogEntry {
     failures: u32,
     /// Dernière tentative de redémarrage (unix).
     last_attempt: i64,
+    /// Passes consécutives où le service était dégradé (fuite de descripteurs).
+    #[serde(default)]
+    degraded: u32,
 }
 
 fn watchdog_state_path(root: &Path) -> PathBuf {
@@ -765,6 +788,18 @@ async fn watchdog_pass(root: &Path, base: u64, max: u64) -> Result<Vec<serde_jso
             state.services.remove(&svc.name);
             continue;
         }
+        // Fuite de descripteurs : une seule passe au-dessus du seuil peut être
+        // un pic légitime (rafale de trafic). On exige deux passes
+        // consécutives — soit ~60 s avec le cron du watchdog — avant de
+        // conclure à une fuite, ce qui permet un seuil proche du repos.
+        if health == ServiceHealth::Degraded {
+            let e = state.services.entry(svc.name.clone()).or_default();
+            if !track_degraded(&mut e.degraded, health) {
+                continue;
+            }
+        } else if let Some(e) = state.services.get_mut(&svc.name) {
+            track_degraded(&mut e.degraded, health);
+        }
         // Le conteneur est mort, ou vivant mais dégradé. Un arrêt explicite
         // (`rudocker service stop`) le marque `exited` : on respecte
         // l'intention de l'utilisateur. Seul un crash (la base dit encore
@@ -795,6 +830,7 @@ async fn watchdog_pass(root: &Path, base: u64, max: u64) -> Result<Vec<serde_jso
             // doit croître, sinon on le redémarre toutes les 60 s.
             entry.failures = entry.failures.saturating_add(1);
         }
+        entry.degraded = 0;
         entry.last_attempt = now;
         // Remise en route. Le conteneur est déjà mort : `start_one` suffit
         // (l'anti-doublon vérifie qu'aucun proot ne tourne encore). En cas
@@ -1295,6 +1331,35 @@ services:
     }
 
     #[test]
+    fn watchdog_sante_et_fuite() {
+        // Pas de processus : mort, quel que soit le seuil.
+        assert_eq!(service_health(&[], 0, 64), ServiceHealth::Dead);
+        // Seuil absent (0) : jamais dégradé.
+        assert_eq!(service_health(&[42], 10_000, 0), ServiceHealth::Healthy);
+        // Sous le seuil : sain. Au-dessus : dégradé.
+        assert_eq!(service_health(&[42], 35, 64), ServiceHealth::Healthy);
+        assert_eq!(service_health(&[42], 65, 64), ServiceHealth::Degraded);
+    }
+
+    #[test]
+    fn watchdog_fuite_confirmee_sur_deux_passes() {
+        let mut streak = 0u32;
+        // Un pic isolé de descripteurs ne suffit pas.
+        assert!(!track_degraded(&mut streak, ServiceHealth::Degraded));
+        assert_eq!(streak, 1);
+        // Deuxième passe consécutive : fuite confirmée.
+        assert!(track_degraded(&mut streak, ServiceHealth::Degraded));
+        // Une passe saine remet le compteur à zéro.
+        assert!(!track_degraded(&mut streak, ServiceHealth::Healthy));
+        assert_eq!(streak, 0);
+        assert!(!track_degraded(&mut streak, ServiceHealth::Degraded));
+        // Idem après un arrêt.
+        let mut streak = 5u32;
+        assert!(!track_degraded(&mut streak, ServiceHealth::Dead));
+        assert_eq!(streak, 0);
+    }
+
+    #[test]
     fn watchdog_backoff_croit_et_est_borne() {
         // Premier crash : délai de base. Puis doublement jusqu'au plafond.
         assert_eq!(watchdog_delay(60, 900, 0), 60);
@@ -1399,12 +1464,21 @@ services:
             WatchdogEntry {
                 failures: 3,
                 last_attempt: 1_766_937_600,
+                degraded: 1,
             },
         );
         save_watchdog_state(&root, &state).unwrap();
         let loaded = load_watchdog_state(&root);
         assert_eq!(loaded.services["earnapp"].failures, 3);
         assert_eq!(loaded.services["earnapp"].last_attempt, 1_766_937_600);
+        assert_eq!(loaded.services["earnapp"].degraded, 1);
+        // Un état écrit par une version sans `degraded` reste lisible.
+        std::fs::write(
+            watchdog_state_path(&root),
+            br#"{"services":{"earnapp":{"failures":2,"last_attempt":1}}}"#,
+        )
+        .unwrap();
+        assert_eq!(load_watchdog_state(&root).services["earnapp"].degraded, 0);
         // Un fichier corrompu ne doit pas empêcher le watchdog de tourner.
         std::fs::write(watchdog_state_path(&root), b"{pas du json").unwrap();
         assert!(load_watchdog_state(&root).services.is_empty());

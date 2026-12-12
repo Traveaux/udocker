@@ -237,7 +237,7 @@ Déclaration dans `~/.rudocker/services.yaml` :
     backend: "proot"
     autostart: true
     restart: "unless-stopped"
-    max_fds: 64
+    max_fds: 48
 ```
 
 Application :
@@ -280,7 +280,7 @@ Deux corrections ont été apportées :
 
    ```yaml
      earnapp:
-       max_fds: 64         # sain : 28-34 ; dégradé observé : 11 228
+       max_fds: 48         # sain : 31-35 (pic 41) ; dégradé observé : 11 228
    ```
 
    Le seuil est **par service** : Nextcloud (Apache, 12 processus) plafonne
@@ -306,24 +306,30 @@ client restait donc dégradé pendant ~2 h 30 avant d'être relancé, et le
 tableau de bord ne comptait qu'environ 10 h de connexion par jour.
 
 Le 13/12 à 00:04, la mesure fine a montré la séquence réelle : le client
-tourne à **31-34 descripteurs** (4 à 6 sockets) tant que le tunnel tient,
-puis le compteur monte dès que la connexion se perd. Le seuil a été ramené à
-**64** (≈ 2× la mesure saine) :
+tourne à **31-35 descripteurs** (4 à 6 sockets) tant que le tunnel tient, puis
+le compteur monte dès que la connexion se perd. Une rafale de trafic ouvre
+brièvement 14 sockets (41 descripteurs) : c'est un pic légitime, pas une
+fuite. Le seuil a donc été fixé à **48**, avec confirmation sur **deux passes
+consécutives** du watchdog (une minute d'écart) pour ignorer ces pics :
 
 ```yaml
   earnapp:
-    max_fds: 64
+    max_fds: 48
 ```
 
-Le redémarrage intervient maintenant quelques minutes après le début de la
+Le redémarrage intervient maintenant 5 à 8 minutes après le début de la
 fuite, au lieu de ~2 h 30. Le log du watchdog est horodaté (UTC), ce qui
 permet de vérifier la cadence :
 
 ```bash
 tail -5 ~/rudocker-watchdog.log
-# 2026-12-12T23:04:44Z earnapp : restarted (dégradé : 68 descripteurs ouverts, ...)
+# 2026-12-13T00:41:12Z earnapp : restarted (dégradé : 61 descripteurs ouverts, échecs consécutifs : 1)
 stat -c '%y' ~/earnapp/etc/oldcid   # heure locale de la nouvelle session
 ```
+
+Le redémarrage coûte ~5 s : `oldcid` est réécrit quelques secondes après le
+démarrage (mesuré : 00:04:40 → 00:04:44), avec l'adresse publique du moment.
+
 
 ## 4. Nouveau nœud
 
@@ -421,9 +427,9 @@ Mesures du 12-13/12, une fois la détection active : **9 redémarrages en
 24 h**, tous pour `fd_leak`, avec 258 à 292 descripteurs au moment de la
 reprise. Le client fuyait donc pendant ~2 h 30 avant d'être relancé, ce qui
 explique les ~10 h de connexion comptées par le tableau de bord. Depuis le
-passage à `max_fds: 64` (13/12 00:04), la reprise intervient quelques
-minutes après le début de la fuite ; la cadence réelle est à confirmer sur
-plusieurs jours via le log horodaté :
+passage à `max_fds: 48` avec confirmation sur deux passes (13/12), la reprise
+intervient 5 à 8 minutes après le début de la fuite ; la cadence réelle est à
+confirmer sur plusieurs jours via le log horodaté :
 
 ```bash
 tail -20 ~/rudocker-watchdog.log

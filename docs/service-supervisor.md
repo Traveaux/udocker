@@ -166,12 +166,13 @@ Le champ `max_fds` (par service) donne au watchdog un second signal :
 services:
   earnapp:
     container: "earnapp"
-    max_fds: 64           # 0 ou absent = pas de limite
+    max_fds: 48           # 0 ou absent = pas de limite
 ```
 
 - le watchdog compte les descripteurs ouverts du processus invité **et de ses
   descendants** (`/proc/<pid>/fd`) ;
-- au-delà du seuil, le service est classé **dégradé** : il est arrêté puis
+- au-delà du seuil **pendant deux passes consécutives** (une minute d'écart
+  avec le cron), le service est classé **dégradé** : il est arrêté puis
   redémarré (un client qui fuit ses descripteurs ne récupère jamais seul) ;
 - le backoff s'applique comme pour un crash : la suite des tentatives est
   espacée (60 s, 120 s, 240 s…), donc un seuil mal choisi ne provoque pas un
@@ -179,21 +180,26 @@ services:
 - un service explicitement arrêté (`rudocker service stop`) n'est jamais
   relancé, même s'il dépasse le seuil.
 
+La confirmation sur deux passes existe parce qu'un client légitime ouvre des
+sockets en rafale : EarnApp mesuré au repos tient 4 à 7 sockets (31 à 35
+descripteurs) et monte à 14 sockets (41 descripteurs) pendant quelques
+secondes quand il sert du trafic. Un pic isolé ne doit donc pas tuer un
+processus sain ; une fuite, elle, ne redescend pas.
+
 Le seuil est **par service** et non global : un serveur web légitime peut
 ouvrir beaucoup de descripteurs (Nextcloud avec ses processus Apache), alors
 qu'un client Node.js en ouvre quelques dizaines en bon état. Mesures de
 référence sur le téléphone : 15 à 123 descripteurs pour les services sains,
-**28 à 34 pour EarnApp en bonne santé** (4 à 6 sockets), 258 à 292 au moment
+**31 à 35 pour EarnApp en bonne santé** (pic mesuré : 41), 258 à 292 au moment
 où le watchdog le reprenait, 11 228 après 29 h de fuite.
 
 **Le seuil doit être proche de la mesure saine, pas arbitrairement haut.**
 Avec `max_fds: 256`, EarnApp restait dégradé pendant ~2 h 30 avant d'être
 redémarré : le tableau de bord ne comptait qu'environ 10 h de connexion par
-jour. Avec `max_fds: 64` (≈ 2× la mesure saine), le redémarrage intervient
-quelques minutes après le début de la fuite, c'est-à-dire au moment où le
-client perd sa connexion. Un seuil trop bas (par exemple 40) redémarre aussi
-le service lors d'un pic légitime de sockets (rafale de trafic) ; le backoff
-évite alors l'emballement, mais le seuil à 2× est un bon compromis.
+jour. La fuite ajoute ~2 à 8 descripteurs par minute une fois la connexion
+perdue : avec `max_fds: 48`, la reprise tombe 5 à 8 minutes après la perte,
+contre plus de 10 minutes avec 64. Un seuil trop bas (par exemple 40)
+redémarrerait sur le pic légitime de 41.
 
 ```bash
 # Mesurer la baseline avant de fixer le seuil (fds et sockets).
