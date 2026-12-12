@@ -820,6 +820,7 @@ async fn watchdog_pass(root: &Path, base: u64, max: u64) -> Result<Vec<serde_jso
             entry.failures = entry.failures.saturating_add(1);
         }
         actions.push(serde_json::json!({
+            "ts": now_rfc3339(),
             "service": svc.name,
             "action": if ok { "restarted" } else { "failed" },
             "reason": match health {
@@ -857,6 +858,7 @@ pub(crate) async fn cmd_service_watchdog(
             emit_json(&serde_json::json!({"watchdog": actions}));
         } else {
             for a in &actions {
+                let ts = a["ts"].as_str().unwrap_or("?");
                 let name = a["service"].as_str().unwrap_or("?");
                 let action = a["action"].as_str().unwrap_or("?");
                 let failures = a["failures"].as_u64().unwrap_or(0);
@@ -864,11 +866,11 @@ pub(crate) async fn cmd_service_watchdog(
                 let fds = a["fds"].as_u64().unwrap_or(0);
                 if reason == "fd_leak" {
                     println!(
-                        "{name} : {action} (dégradé : {fds} descripteurs ouverts, \
+                        "{ts} {name} : {action} (dégradé : {fds} descripteurs ouverts, \
                          échecs consécutifs : {failures})"
                     );
                 } else {
-                    println!("{name} : {action} (échecs consécutifs : {failures})");
+                    println!("{ts} {name} : {action} (échecs consécutifs : {failures})");
                 }
             }
         }
