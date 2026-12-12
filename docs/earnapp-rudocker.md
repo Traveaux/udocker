@@ -436,6 +436,26 @@ tail -20 ~/rudocker-watchdog.log
 rudocker service ls --json | jq '.[] | select(.name=="earnapp") | {fds, max_fds}'
 ```
 
+Télémétrie temporaire mise en place le 13/12 pour vérifier la cadence (à
+retirer une fois le comportement confirmé sur quelques jours) :
+
+| Fichier | Contenu |
+|---|---|
+| `~/.tmp/earnmon.csv` | une ligne par minute : pid, fds, sockets, taille du log SDK, mtime de `oldcid`, `io_rchar/wchar`, arbre des processus |
+| `~/.tmp/ipmon.csv` | toutes les 5 min : adresse publique vue par Internet et IP enregistrée dans `oldcid` |
+| `~/.tmp/cronbeat.log` | un horodatage par minute : un trou signale un gel d'Android (doze) |
+| `~/.tmp/earnstat.py` | synthèse par session (durée, fds max, heure du premier pic) |
+
+Retrait (crontab + fichiers) :
+
+```bash
+crontab -l | grep -v 'earnmon_once.py' | grep -v 'ipmon_once.py' \
+  | grep -v 'cronbeat.log' | crontab -
+rm -f ~/.tmp/earnmon_once.py ~/.tmp/earnmon.py ~/.tmp/earnmon.csv ~/.tmp/earnmon.err \
+      ~/.tmp/ipmon_once.py ~/.tmp/ipmon.csv ~/.tmp/cronbeat.log ~/.tmp/earnstat.py \
+      ~/.tmp/cron.bak ~/.tmp/e2.txt
+```
+
 Les logs de service sont désormais bornés (rotation *copytruncate*, 10 Mio
 par défaut, voir [service-supervisor.md](service-supervisor.md#rotation-des-logs)) :
 c'est ce qui manquait pour un fonctionnement 24/7 sur un stockage partagé.
