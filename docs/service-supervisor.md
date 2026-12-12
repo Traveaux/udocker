@@ -158,9 +158,7 @@ Le watchdog détecte un **processus mort**. Mais un client peut rester vivant
 et ne plus faire son travail : c'est ce qu'a fait EarnApp sur le téléphone.
 Le client fuyait ses descripteurs (sockets jamais fermées) : le processus
 restait en vie, le watchdog ne voyait rien, et le tableau de bord EarnApp
-annonçait un nœud hors ligne pendant ~29 heures. Le fichier d'identifiant de
-connexion (`oldcid`) n'avait pas bougé depuis 29 h, preuve que le client
-n'était plus connecté.
+annonçait un nœud hors ligne pendant ~29 heures.
 
 Le champ `max_fds` (par service) donne au watchdog un second signal :
 
@@ -168,7 +166,7 @@ Le champ `max_fds` (par service) donne au watchdog un second signal :
 services:
   earnapp:
     container: "earnapp"
-    max_fds: 256          # 0 ou absent = pas de limite
+    max_fds: 64           # 0 ou absent = pas de limite
 ```
 
 - le watchdog compte les descripteurs ouverts du processus invité **et de ses
@@ -185,10 +183,28 @@ Le seuil est **par service** et non global : un serveur web légitime peut
 ouvrir beaucoup de descripteurs (Nextcloud avec ses processus Apache), alors
 qu'un client Node.js en ouvre quelques dizaines en bon état. Mesures de
 référence sur le téléphone : 15 à 123 descripteurs pour les services sains,
-28 pour EarnApp, 11 228 pour EarnApp dégradé.
+**28 à 34 pour EarnApp en bonne santé** (4 à 6 sockets), 258 à 292 au moment
+où le watchdog le reprenait, 11 228 après 29 h de fuite.
+
+**Le seuil doit être proche de la mesure saine, pas arbitrairement haut.**
+Avec `max_fds: 256`, EarnApp restait dégradé pendant ~2 h 30 avant d'être
+redémarré : le tableau de bord ne comptait qu'environ 10 h de connexion par
+jour. Avec `max_fds: 64` (≈ 2× la mesure saine), le redémarrage intervient
+quelques minutes après le début de la fuite, c'est-à-dire au moment où le
+client perd sa connexion. Un seuil trop bas (par exemple 40) redémarre aussi
+le service lors d'un pic légitime de sockets (rafale de trafic) ; le backoff
+évite alors l'emballement, mais le seuil à 2× est un bon compromis.
 
 ```bash
+# Mesurer la baseline avant de fixer le seuil (fds et sockets).
 rudocker service ls --json | jq '.[] | {name, fds, max_fds}'
+```
+
+Le log du watchdog est horodaté (UTC) depuis le 13/12, ce qui permet de
+corréler un redémarrage avec `~/earnapp/etc/oldcid` et le tableau de bord :
+
+```
+2026-12-12T23:04:44Z earnapp : restarted (dégradé : 68 descripteurs ouverts, échecs consécutifs : 1)
 ```
 
 ## Rotation des logs

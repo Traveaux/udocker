@@ -237,7 +237,7 @@ Déclaration dans `~/.rudocker/services.yaml` :
     backend: "proot"
     autostart: true
     restart: "unless-stopped"
-    max_fds: 256
+    max_fds: 64
 ```
 
 Application :
@@ -259,7 +259,7 @@ Deux mesures ont départagé les hypothèses :
 
 | Mesure | Valeur | Lecture |
 |---|---|---|
-| `~/earnapp/etc/oldcid` (id de connexion) | figé au **08/12 15:33** | plus aucune connexion réussie depuis ~29 h |
+| `~/earnapp/etc/oldcid` (id de connexion) | figé au **08/12 15:33** | aucune nouvelle session depuis ~29 h |
 | descripteurs ouverts (`/proc/<pid>/fd`) | **11 208** (limite 32 768) | fuite de sockets : le client accumule sans jamais fermer |
 | Termux dans `top-app`, `oom_score_adj=0` | — | Android ne bridait pas le processus |
 | peer-nodes TCP 443 + TLS | OK | le réseau n'était pas en cause |
@@ -280,11 +280,11 @@ Deux corrections ont été apportées :
 
    ```yaml
      earnapp:
-       max_fds: 256        # sain : 28 ; dégradé observé : 11 228
+       max_fds: 64         # sain : 28-34 ; dégradé observé : 11 228
    ```
 
    Le seuil est **par service** : Nextcloud (Apache, 12 processus) plafonne
-   à 123 descripteurs, le seuil commun de 256 serait trop juste.
+   à 123 descripteurs.
 
 2. **Le client crashait sur l'assertion epoll de libuv** au moment de
    l'arrêt (`uv__io_poll: Assertion no_epoll_wait == 0 || no_epoll_pwait
@@ -292,8 +292,38 @@ Deux corrections ont été apportées :
    côté superviseur. Le redémarrage reste nécessaire, d'où le watchdog.
 
 > La cause racine de la fuite (bogue du client EarnApp 1.665.73) n'est pas
-> corrigée : le watchdog limite les dégâts, il ne les empêche pas. Une mise
-> à jour du client est à envisager.
+> corrigée : le watchdog limite les dégâts, il ne les empêche pas. Le
+> 13/12, l'installateur officiel (`brightdata.com/static/earnapp/install.sh`)
+> épinglait toujours la version **1.665.73** : aucune mise à jour n'est
+> disponible. Le binaire du téléphone est la variante `-ssl3` (48 811 707
+> octets), la seule proposée pour OpenSSL 3.
+
+### 13/12 — le seuil de 256 était trop haut
+
+Mesures sur 24 h (12-13/12) : **9 redémarrages**, tous déclenchés par
+`fd_leak`, avec 258 à 292 descripteurs ouverts au moment de la reprise. Le
+client restait donc dégradé pendant ~2 h 30 avant d'être relancé, et le
+tableau de bord ne comptait qu'environ 10 h de connexion par jour.
+
+Le 13/12 à 00:04, la mesure fine a montré la séquence réelle : le client
+tourne à **31-34 descripteurs** (4 à 6 sockets) tant que le tunnel tient,
+puis le compteur monte dès que la connexion se perd. Le seuil a été ramené à
+**64** (≈ 2× la mesure saine) :
+
+```yaml
+  earnapp:
+    max_fds: 64
+```
+
+Le redémarrage intervient maintenant quelques minutes après le début de la
+fuite, au lieu de ~2 h 30. Le log du watchdog est horodaté (UTC), ce qui
+permet de vérifier la cadence :
+
+```bash
+tail -5 ~/rudocker-watchdog.log
+# 2026-12-12T23:04:44Z earnapp : restarted (dégradé : 68 descripteurs ouverts, ...)
+stat -c '%y' ~/earnapp/etc/oldcid   # heure locale de la nouvelle session
+```
 
 ## 4. Nouveau nœud
 
@@ -367,7 +397,7 @@ n'est plus utilisé. Le nœud actif est `sdk-node-0e8787a375ec413091d0d2d3f998db
 L'ancien nœud non enregistré `sdk-node-9201…` n'existe que dans
 `~/earnapp/etc.old`.
 
-## 8. Bilan de stabilité (2026-12-09)
+## 8. Bilan de stabilité (2026-12-13)
 
 Après la correction du superviseur (2026-12-05 18:26) :
 
@@ -379,13 +409,26 @@ Après la correction du superviseur (2026-12-05 18:26) :
 | Redémarrages | cron aveugle toutes les 4 h | 1 (manuel, le 05/12) |
 
 Le processus `earnapp run` tournait sans interruption depuis le 2026-12-05
-18:26 (PID inchangé, `brd_sdk3.log` alimenté en continu) et le watchdog
-n'avait eu aucune reprise à faire : `~/.rudocker/watchdog.json` était vide.
+18:26 (PID inchangé) et le watchdog n'avait eu aucune reprise à faire :
+`~/.rudocker/watchdog.json` était vide.
 
 > **Réserve importante** : « sans crash » ne veut pas dire « connecté ». Le
 > 09/12, le client vivait mais avait perdu sa connexion (voir § 3). Le
 > watchdog ne voyait que les processus morts. C'est ce qui a motivé la
 > détection des services dégradés (`max_fds`).
+
+Mesures du 12-13/12, une fois la détection active : **9 redémarrages en
+24 h**, tous pour `fd_leak`, avec 258 à 292 descripteurs au moment de la
+reprise. Le client fuyait donc pendant ~2 h 30 avant d'être relancé, ce qui
+explique les ~10 h de connexion comptées par le tableau de bord. Depuis le
+passage à `max_fds: 64` (13/12 00:04), la reprise intervient quelques
+minutes après le début de la fuite ; la cadence réelle est à confirmer sur
+plusieurs jours via le log horodaté :
+
+```bash
+tail -20 ~/rudocker-watchdog.log
+rudocker service ls --json | jq '.[] | select(.name=="earnapp") | {fds, max_fds}'
+```
 
 Les logs de service sont désormais bornés (rotation *copytruncate*, 10 Mio
 par défaut, voir [service-supervisor.md](service-supervisor.md#rotation-des-logs)) :

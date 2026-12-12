@@ -22,7 +22,9 @@ services:
     restart: "unless-stopped"
     # Nombre maximal de descripteurs ouverts tolérés. Au-delà, le watchdog
     # considère le service dégradé et le redémarre (fuite de sockets).
-    max_fds: 512
+    # Régler à ~2× la mesure saine (`rudocker service ls --json`), pas à une
+    # valeur arbitrairement haute : un seuil trop haut retarde la reprise.
+    max_fds: 128
 
   # Conteneur existant, démarré par rudocker.
   mindustry:
