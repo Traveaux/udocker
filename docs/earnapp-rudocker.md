@@ -331,9 +331,22 @@ descripteurs au-delà de 54, donc la perte de connexion n'était pas visible
 dans les descripteurs. Un rafraîchissement horaire borne cette zone aveugle à
 une heure.
 
-Mesure du 13/12 02:05 (premier rafraîchissement planifié, session de 120 min
-sans fuite) : `oldcid` réécrit 11 s après le démarrage, nouvelle session
-`ls3c4p443…`, adresse publique inchangée.
+Mesures du 13/12 après passage à `restart_after: 3600` : deux rafraîchissements
+planifiés espacés de **3600 s exactement** (`01:05:01Z` puis `02:05:01Z`), avec
+un nouveau PID et une nouvelle session à chaque fois (`oldcid` réécrit 3 à
+11 s après l'arrêt). La session intermédiaire a duré 60 min, pic 49
+descripteurs, **aucune minute au-dessus de 64** : le seuil de fuite n'a jamais
+été approché, c'est donc bien le rafraîchissement qui a repris la main.
+Parallèlement, l'adresse publique est restée `83.194.108.206` sur 33 relevés
+HTTPS consécutifs (3 h, aucune requête en échec) et le log interne du client
+n'a jamais cessé d'être écrit plus de 44 s : sur cette fenêtre, aucun des
+signaux locaux ne montre de coupure.
+
+Ce que cela garantit, et ce que cela ne garantit pas : la plus longue coupure
+non détectée est bornée par `restart_after` (1 h) et une fuite est reprise en
+~10 min. En revanche, aucun signal local ne prouve que le client *servait* du
+trafic pendant l'heure : le tableau de bord reste la seule mesure des heures
+en ligne.
 
 Le log du watchdog est horodaté (UTC), ce qui permet de vérifier la cadence :
 
@@ -441,15 +454,23 @@ Le processus `earnapp run` tournait sans interruption depuis le 2026-12-05
 
 Mesures du 12-13/12, une fois la détection active : **9 redémarrages en
 24 h**, tous pour `fd_leak`, avec 258 à 292 descripteurs au moment de la
-reprise. Le client fuyait donc pendant ~2 h 30 avant d'être relancé, ce qui
-explique les ~10 h de connexion comptées par le tableau de bord. Depuis le
-passage à `max_fds: 96` avec confirmation sur deux passes (13/12), la reprise
-intervient une dizaine de minutes après le début de la fuite ; la cadence
-réelle est à confirmer sur plusieurs jours via le log horodaté :
+reprise. Le client fuyait donc pendant ~2 h 30 avant d'être relancé. Depuis le
+13/12, deux garde-fous se complètent :
+
+- `max_fds: 96` avec confirmation sur deux passes : une fuite est reprise une
+  dizaine de minutes après son début ;
+- `restart_after: 3600` : une session est rafraîchie au plus tard au bout
+  d'une heure, même si le client paraît sain.
+
+Vérifié en production le 13/12 : deux rafraîchissements espacés de 3600 s
+exactement, nouveaux PID et nouvelles sessions à chaque fois, aucune minute
+au-dessus de 64 descripteurs entre les deux, adresse publique stable
+(33 relevés HTTPS, 3 h) et log interne du client toujours actif (arrêt
+d'écriture maximal : 44 s). La cadence reste à suivre dans le log horodaté :
 
 ```bash
 tail -20 ~/rudocker-watchdog.log
-rudocker service ls --json | jq '.[] | select(.name=="earnapp") | {fds, max_fds}'
+rudocker service ls --json | jq '.[] | select(.name=="earnapp") | {fds, max_fds, restart_after}'
 ```
 
 Télémétrie temporaire mise en place le 13/12 pour vérifier la cadence (à
