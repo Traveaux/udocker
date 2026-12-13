@@ -462,36 +462,32 @@ reprise. Le client fuyait donc pendant ~2 h 30 avant d'être relancé. Depuis le
 - `restart_after: 3600` : une session est rafraîchie au plus tard au bout
   d'une heure, même si le client paraît sain.
 
-Vérifié en production le 13/12 : deux rafraîchissements espacés de 3600 s
-exactement, nouveaux PID et nouvelles sessions à chaque fois, aucune minute
-au-dessus de 64 descripteurs entre les deux, adresse publique stable
-(33 relevés HTTPS, 3 h) et log interne du client toujours actif (arrêt
-d'écriture maximal : 44 s). La cadence reste à suivre dans le log horodaté :
+Vérifié en production le 13/12 sur **trois cycles consécutifs** de
+`restart_after: 3600` (02:05, 03:05 et 04:06 locales : 3600 s puis 3659 s
+d'écart, le cron passant chaque minute) :
+
+| Session | Durée | fds max | minutes au-dessus de 64 |
+|---|---|---|---|
+| `14478` | 120 min | 54 | 0 |
+| `20784` | 60 min | 49 | 0 |
+| `23515` | 60 min | 37 | 0 |
+
+Chaque reprise a produit un nouveau PID et une nouvelle session (`oldcid`
+réécrit 3 à 11 s après), aucune fuite n'a été détectée entre-temps, l'adresse
+publique est restée stable (45 relevés HTTPS sur 4 h) et le log interne du
+client n'a jamais cessé d'être écrit plus de 56 s. La cadence se suit dans le
+log horodaté :
 
 ```bash
 tail -20 ~/rudocker-watchdog.log
 rudocker service ls --json | jq '.[] | select(.name=="earnapp") | {fds, max_fds, restart_after}'
 ```
 
-Télémétrie temporaire mise en place le 13/12 pour vérifier la cadence (à
-retirer une fois le comportement confirmé sur quelques jours) :
-
-| Fichier | Contenu |
-|---|---|
-| `~/.tmp/earnmon.csv` | une ligne par minute : pid, fds, sockets, taille du log SDK, mtime de `oldcid`, `io_rchar/wchar`, arbre des processus |
-| `~/.tmp/ipmon.csv` | toutes les 5 min : adresse publique vue par Internet et IP enregistrée dans `oldcid` |
-| `~/.tmp/cronbeat.log` | un horodatage par minute : un trou signale un gel d'Android (doze) |
-| `~/.tmp/earnstat.py` | synthèse par session (durée, fds max, heure du premier pic) |
-
-Retrait (crontab + fichiers) :
-
-```bash
-crontab -l | grep -v 'earnmon_once.py' | grep -v 'ipmon_once.py' \
-  | grep -v 'cronbeat.log' | crontab -
-rm -f ~/.tmp/earnmon_once.py ~/.tmp/earnmon.py ~/.tmp/earnmon.csv ~/.tmp/earnmon.err \
-      ~/.tmp/ipmon_once.py ~/.tmp/ipmon.csv ~/.tmp/cronbeat.log ~/.tmp/earnstat.py \
-      ~/.tmp/cron.bak ~/.tmp/e2.txt
-```
+La télémétrie temporaire qui a servi à ces mesures (une ligne par minute :
+PID, descripteurs, sockets, mtime du log SDK, `io_rchar/wchar`, arbre des
+processus ; adresse publique toutes les 5 min ; heartbeat cron pour détecter
+un gel d'Android) a été retirée le 13/12 à 04:07, crontab comprise. Les traces
+restantes sont `~/rudocker-watchdog.log` et `~/earnapp/etc/oldcid`.
 
 Les logs de service sont désormais bornés (rotation *copytruncate*, 10 Mio
 par défaut, voir [service-supervisor.md](service-supervisor.md#rotation-des-logs)) :
