@@ -43,7 +43,7 @@ services:
 Champs : `container` (conteneur existant), `image` (création depuis une
 image locale), `clone_from` (instance isolée), `command`, `environment`
 (mapping ou liste `KEY=VAL`), `volumes` (`hote:conteneur`), `workdir`,
-`user`, `log`, `backend`, `autostart`, `restart`, `max_fds`.
+`user`, `log`, `backend`, `autostart`, `restart`, `max_fds`, `restart_after`.
 
 ## Commandes
 
@@ -206,6 +206,42 @@ milieu d'une rafale de trafic, ce qui interrompt les transferts en cours.
 # Mesurer la baseline avant de fixer le seuil (fds et sockets).
 rudocker service ls --json | jq '.[] | {name, fds, max_fds}'
 ```
+
+## Rafraîchissement périodique (`restart_after`)
+
+La détection ci-dessus ne voit qu'un symptôme : la fuite de descripteurs.
+Un client peut aussi perdre sa connexion **sans** fuir — EarnApp, par
+exemple, ne se reconnecte jamais seul après une coupure silencieuse, même
+avec un nombre de descripteurs normal. Aucun seuil ne peut détecter ce cas.
+
+`restart_after` (en secondes) borne la durée de vie d'une session : à
+l'échéance, le watchdog arrête et redémarre le service **même s'il paraît
+sain**. C'est le filet de sécurité du cas silencieux, pas un mécanisme de
+détection.
+
+```yaml
+services:
+  earnapp:
+    container: "earnapp"
+    max_fds: 96
+    restart_after: 7200   # 0 ou absent = jamais rafraîchi
+```
+
+- l'échéance se calcule sur `started_at` du conteneur (le redémarrage le
+  remet à zéro) ;
+- un service explicitement arrêté (`rudocker service stop`) n'est **jamais**
+  redémarré, même à l'échéance : la décision passe par la même garde que les
+  crashes (statut `running` + politique de restart) ;
+- le log distingue les deux causes :
+
+```
+2026-12-13T03:12:05Z earnapp : restarted (rafraîchissement : durée de vie maximale atteinte, échecs consécutifs : 0)
+2026-12-13T03:41:12Z earnapp : restarted (dégradé : 98 descripteurs ouverts, échecs consécutifs : 1)
+```
+
+Coût mesuré sur le téléphone : ~5 s entre l'arrêt et la réécriture de
+`oldcid` (nouvelle session). Sur 24 h, un `restart_after: 7200` ajoute au
+plus 12 redémarrages, soit ~1 min de coupure cumulée.
 
 Le log du watchdog est horodaté (UTC) depuis le 13/12, ce qui permet de
 corréler un redémarrage avec `~/earnapp/etc/oldcid` et le tableau de bord :

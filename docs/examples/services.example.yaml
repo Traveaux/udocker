@@ -25,6 +25,10 @@ services:
     # Régler à ~2× la mesure saine (`rudocker service ls --json`), pas à une
     # valeur arbitrairement haute : un seuil trop haut retarde la reprise.
     max_fds: 128
+    # Rafraîchissement périodique (secondes) : redémarre le service à
+    # l'échéance même s'il paraît sain. Pour un client qui ne se reconnecte
+    # pas seul après une coupure silencieuse. 0 ou absent = jamais.
+    restart_after: 0
 
   # Conteneur existant, démarré par rudocker.
   mindustry:

@@ -238,6 +238,7 @@ Déclaration dans `~/.rudocker/services.yaml` :
     autostart: true
     restart: "unless-stopped"
     max_fds: 96
+    restart_after: 7200
 ```
 
 Application :
@@ -281,6 +282,7 @@ Deux corrections ont été apportées :
    ```yaml
      earnapp:
        max_fds: 96         # sain : 31-35 (pic 54) ; dégradé observé : 11 228
+       restart_after: 7200 # filet : session rafraîchie au plus tard toutes les 2 h
    ```
 
    Le seuil est **par service** : Nextcloud (Apache, 12 processus) plafonne
@@ -316,10 +318,14 @@ watchdog (une minute d'écart) pour ignorer ces pics :
 ```yaml
   earnapp:
     max_fds: 96
+    restart_after: 7200
 ```
 
 Le redémarrage intervient maintenant une dizaine de minutes après le début de
-la fuite, au lieu de ~2 h 30. Le log du watchdog est horodaté (UTC), ce qui
+la fuite, au lieu de ~2 h 30. `restart_after: 7200` couvre en plus le cas
+silencieux : une session est rafraîchie au bout de 2 h même si le client
+paraît sain, car EarnApp ne se reconnecte jamais seul après une coupure sans
+fuite. Le log du watchdog est horodaté (UTC), ce qui
 permet de vérifier la cadence :
 
 ```bash

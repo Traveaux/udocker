@@ -81,6 +81,12 @@ pub struct ServiceSpec {
     /// le redémarre : un client qui fuit ses descripteurs (sockets jamais
     /// fermées) reste en vie mais cesse de faire son travail.
     pub max_fds: Option<u64>,
+    /// Durée de vie maximale d'une session avant rafraîchissement (secondes).
+    ///
+    /// Redémarre le service à l'échéance même s'il paraît sain. Filet de
+    /// sécurité pour un client qui perd sa connexion sans fuir de
+    /// descripteurs (EarnApp ne se reconnecte jamais seul). 0 = jamais.
+    pub restart_after: Option<u64>,
     /// Backend (`proot` par défaut).
     pub backend: Option<String>,
 }
@@ -173,12 +179,14 @@ pub(crate) fn cmd_service_apply(root: &Path, file: &Path, as_json: bool) -> Resu
                 log_path: Some(&log),
                 autostart: spec.autostart,
                 max_fds: spec.max_fds,
+                restart_after: spec.restart_after,
             },
         )?;
         applied.push(serde_json::json!({
             "service": name, "container": cont.id,
             "container_name": cont.name, "autostart": spec.autostart,
             "log": log, "max_fds": spec.max_fds,
+            "restart_after": spec.restart_after,
         }));
     }
     if as_json {
@@ -644,6 +652,15 @@ fn service_health(live: &[u32], fds: u64, max_fds: u64) -> ServiceHealth {
 ///
 /// Toute observation non dégradée remet le compteur à zéro : un pic isolé de
 /// descripteurs (rafale de trafic) ne doit jamais déclencher de redémarrage.
+/// Une reprise doit-elle durcir le backoff ?
+///
+/// Un crash rapide (mort moins de `WD_STABLE_AFTER` après son démarrage) et
+/// une fuite de descripteurs comptent comme des échecs ; un rafraîchissement
+/// planifié (`restart_after`), non : c'est un comportement attendu.
+fn counts_as_failure(health: ServiceHealth, quick: bool) -> bool {
+    health == ServiceHealth::Degraded || (quick && health == ServiceHealth::Dead)
+}
+
 fn track_degraded(streak: &mut u32, health: ServiceHealth) -> bool {
     if health != ServiceHealth::Degraded {
         *streak = 0;
@@ -749,6 +766,17 @@ fn started_at_unix(raw: &Option<String>) -> Option<i64> {
     Some(dt.unix_timestamp())
 }
 
+/// Le service a-t-il atteint sa durée de vie maximale (`restart_after`) ?
+///
+/// `None` ou 0 = jamais. Une date de démarrage absente ou illisible ne
+/// déclenche rien : mieux vaut ne pas redémarrer que redémarrer à l'aveugle.
+fn restart_due(started_at: &Option<String>, restart_after: Option<u64>, now: i64) -> bool {
+    let Some(secs) = restart_after.filter(|s| *s > 0) else {
+        return false;
+    };
+    started_at_unix(started_at).is_some_and(|t| now - t >= secs as i64)
+}
+
 /// Une passe de watchdog : relance les services crashés selon leur politique.
 async fn watchdog_pass(root: &Path, base: u64, max: u64) -> Result<Vec<serde_json::Value>> {
     let conn = rudocker_state::open(root)?;
@@ -783,16 +811,22 @@ async fn watchdog_pass(root: &Path, base: u64, max: u64) -> Result<Vec<serde_jso
             rudocker_runtime::proot::fd_count_tree(live[0])
         };
         let health = service_health(&live, fds, svc.max_fds.unwrap_or(0));
+        // Rafraîchissement périodique : même sain, un service peut avoir
+        // perdu sa connexion sans fuir de descripteurs (EarnApp ne se
+        // reconnecte jamais seul). `restart_after` borne la durée de vie
+        // d'une session ; c'est le seul filet pour ce cas silencieux.
+        let due = restart_due(&view.cont.started_at, svc.restart_after, now);
         if health == ServiceHealth::Healthy {
-            // Vivant et sain : plus de backoff.
+            // Vivant, sain et dans sa fenêtre : plus de backoff.
             state.services.remove(&svc.name);
-            continue;
-        }
-        // Fuite de descripteurs : une seule passe au-dessus du seuil peut être
-        // un pic légitime (rafale de trafic). On exige deux passes
-        // consécutives — soit ~60 s avec le cron du watchdog — avant de
-        // conclure à une fuite, ce qui permet un seuil proche du repos.
-        if health == ServiceHealth::Degraded {
+            if !due {
+                continue;
+            }
+        } else if health == ServiceHealth::Degraded {
+            // Fuite de descripteurs : une seule passe au-dessus du seuil peut
+            // être un pic légitime (rafale de trafic). On exige deux passes
+            // consécutives — soit ~60 s avec le cron du watchdog — avant de
+            // conclure à une fuite, ce qui permet un seuil proche du repos.
             let e = state.services.entry(svc.name.clone()).or_default();
             if !track_degraded(&mut e.degraded, health) {
                 continue;
@@ -825,7 +859,7 @@ async fn watchdog_pass(root: &Path, base: u64, max: u64) -> Result<Vec<serde_jso
             .map(|t| now - t < WD_STABLE_AFTER)
             .unwrap_or(false);
         let entry = state.services.entry(svc.name.clone()).or_default();
-        if quick || health == ServiceHealth::Degraded {
+        if counts_as_failure(health, quick) {
             // Un service dégradé est un échec à part entière : le backoff
             // doit croître, sinon on le redémarre toutes les 60 s.
             entry.failures = entry.failures.saturating_add(1);
@@ -836,10 +870,11 @@ async fn watchdog_pass(root: &Path, base: u64, max: u64) -> Result<Vec<serde_jso
         // (l'anti-doublon vérifie qu'aucun proot ne tourne encore). En cas
         // d'échec, le statut reste `running` : la passe suivante retentera
         // après le backoff.
-        let outcome = if health == ServiceHealth::Degraded {
-            // Vivant mais pathologique : on l'arrête pour repartir d'un
-            // processus neuf (le client qui fuit ses descripteurs ne
-            // récupère jamais seul).
+        let outcome = if health == ServiceHealth::Dead {
+            start_one(root, &conn, &svc).await?
+        } else {
+            // Vivant mais à remplacer (fuite ou échéance) : on repart d'un
+            // processus neuf, le client ne se reconnecte jamais seul.
             let _ = stop_one(root, &conn, &svc).await?;
             let started = start_one(root, &conn, &svc).await?;
             if !matches!(started, ServiceOutcome::Started { .. }) {
@@ -848,8 +883,6 @@ async fn watchdog_pass(root: &Path, base: u64, max: u64) -> Result<Vec<serde_jso
                 rudocker_state::mark_expected_running(&conn, &view.cont.id)?;
             }
             started
-        } else {
-            start_one(root, &conn, &svc).await?
         };
         let ok = matches!(outcome, ServiceOutcome::Started { .. });
         if !ok {
@@ -862,7 +895,7 @@ async fn watchdog_pass(root: &Path, base: u64, max: u64) -> Result<Vec<serde_jso
             "reason": match health {
                 ServiceHealth::Dead => "crash",
                 ServiceHealth::Degraded => "fd_leak",
-                ServiceHealth::Healthy => "healthy",
+                ServiceHealth::Healthy => "uptime",
             },
             "fds": fds,
             "outcome": outcome,
@@ -905,6 +938,11 @@ pub(crate) async fn cmd_service_watchdog(
                         "{ts} {name} : {action} (dégradé : {fds} descripteurs ouverts, \
                          échecs consécutifs : {failures})"
                     );
+                } else if reason == "uptime" {
+                    println!(
+                        "{ts} {name} : {action} (rafraîchissement : durée de vie maximale \
+                         atteinte, échecs consécutifs : {failures})"
+                    );
                 } else {
                     println!("{ts} {name} : {action} (échecs consécutifs : {failures})");
                 }
@@ -941,6 +979,7 @@ pub(crate) fn cmd_service_ls(root: &Path, as_json: bool) -> Result<()> {
             "autostart": svc.autostart,
             "log": svc.log_path,
             "max_fds": svc.max_fds,
+            "restart_after": svc.restart_after,
             "fds": if live.is_empty() {
                 0
             } else {
@@ -1357,6 +1396,40 @@ services:
         let mut streak = 5u32;
         assert!(!track_degraded(&mut streak, ServiceHealth::Dead));
         assert_eq!(streak, 0);
+    }
+
+    #[test]
+    fn watchdog_echec_ou_rafraichissement() {
+        // Crash rapide : échec (backoff durci).
+        assert!(counts_as_failure(ServiceHealth::Dead, true));
+        // Crash après une vie stable : pas de durcissement supplémentaire.
+        assert!(!counts_as_failure(ServiceHealth::Dead, false));
+        // Fuite : échec, même si le processus a vécu longtemps.
+        assert!(counts_as_failure(ServiceHealth::Degraded, false));
+        assert!(counts_as_failure(ServiceHealth::Degraded, true));
+        // Rafraîchissement planifié : jamais un échec.
+        assert!(!counts_as_failure(ServiceHealth::Healthy, true));
+        assert!(!counts_as_failure(ServiceHealth::Healthy, false));
+    }
+
+    #[test]
+    fn watchdog_rafraichissement_periodique() {
+        let raw = Some("2026-12-13T00:00:00Z".to_string());
+        let start = started_at_unix(&raw).expect("timestamp");
+        // Pas d'échéance : jamais.
+        assert!(!restart_due(&raw, None, start + 100_000));
+        assert!(!restart_due(&raw, Some(0), start + 100_000));
+        // Sous l'échéance : rien ; à l'échéance : rafraîchir.
+        assert!(!restart_due(&raw, Some(7200), start + 7199));
+        assert!(restart_due(&raw, Some(7200), start + 7200));
+        assert!(restart_due(&raw, Some(7200), start + 9000));
+        // Date absente ou illisible : ne rien déclencher.
+        assert!(!restart_due(&None, Some(7200), start + 100_000));
+        assert!(!restart_due(
+            &Some("pas une date".to_string()),
+            Some(7200),
+            start + 100_000
+        ));
     }
 
     #[test]
