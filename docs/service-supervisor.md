@@ -224,7 +224,7 @@ services:
   earnapp:
     container: "earnapp"
     max_fds: 96
-    restart_after: 7200   # 0 ou absent = jamais rafraîchi
+    restart_after: 3600   # 0 ou absent = jamais rafraîchi
 ```
 
 - l'échéance se calcule sur `started_at` du conteneur (le redémarrage le
@@ -235,13 +235,15 @@ services:
 - le log distingue les deux causes :
 
 ```
-2026-12-13T03:12:05Z earnapp : restarted (rafraîchissement : durée de vie maximale atteinte, échecs consécutifs : 0)
+2026-12-13T01:05:01Z earnapp : restarted (rafraîchissement : durée de vie maximale atteinte, échecs consécutifs : 0)
 2026-12-13T03:41:12Z earnapp : restarted (dégradé : 98 descripteurs ouverts, échecs consécutifs : 1)
 ```
 
 Coût mesuré sur le téléphone : ~5 s entre l'arrêt et la réécriture de
-`oldcid` (nouvelle session). Sur 24 h, un `restart_after: 7200` ajoute au
-plus 12 redémarrages, soit ~1 min de coupure cumulée.
+`oldcid` (nouvelle session). Sur 24 h, un `restart_after: 3600` ajoute au
+plus 24 redémarrages, soit ~2 min de coupure cumulée. Le rafraîchissement ne
+compte pas comme un échec : le backoff n'est pas durci (log `échecs
+consécutifs : 0`).
 
 Le log du watchdog est horodaté (UTC) depuis le 13/12, ce qui permet de
 corréler un redémarrage avec `~/earnapp/etc/oldcid` et le tableau de bord :

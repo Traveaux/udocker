@@ -238,7 +238,7 @@ Déclaration dans `~/.rudocker/services.yaml` :
     autostart: true
     restart: "unless-stopped"
     max_fds: 96
-    restart_after: 7200
+    restart_after: 3600
 ```
 
 Application :
@@ -282,7 +282,7 @@ Deux corrections ont été apportées :
    ```yaml
      earnapp:
        max_fds: 96         # sain : 31-35 (pic 54) ; dégradé observé : 11 228
-       restart_after: 7200 # filet : session rafraîchie au plus tard toutes les 2 h
+       restart_after: 3600 # filet : session rafraîchie au plus tard toutes les heures
    ```
 
    Le seuil est **par service** : Nextcloud (Apache, 12 processus) plafonne
@@ -318,14 +318,22 @@ watchdog (une minute d'écart) pour ignorer ces pics :
 ```yaml
   earnapp:
     max_fds: 96
-    restart_after: 7200
+    restart_after: 3600
 ```
 
 Le redémarrage intervient maintenant une dizaine de minutes après le début de
-la fuite, au lieu de ~2 h 30. `restart_after: 7200` couvre en plus le cas
-silencieux : une session est rafraîchie au bout de 2 h même si le client
+la fuite, au lieu de ~2 h 30. `restart_after: 3600` couvre en plus le cas
+silencieux : une session est rafraîchie au bout d'une heure même si le client
 paraît sain, car EarnApp ne se reconnecte jamais seul après une coupure sans
-fuite. Le log du watchdog est horodaté (UTC), ce qui
+fuite. C'est ce cas qui explique le mieux les ~10 h comptées : les cycles de
+2 h 30 observés avec l'ancien réglage n'ont jamais fait monter les
+descripteurs au-delà de 54, donc la perte de connexion n'était pas visible
+dans les descripteurs. Un rafraîchissement horaire borne cette zone aveugle à
+une heure.
+
+Mesure du 13/12 02:05 (premier rafraîchissement planifié, session de 120 min
+sans fuite) : `oldcid` réécrit 11 s après le démarrage, nouvelle session
+`ls3c4p443…`, adresse publique inchangée. Le log du watchdog est horodaté (UTC), ce qui
 permet de vérifier la cadence :
 
 ```bash
