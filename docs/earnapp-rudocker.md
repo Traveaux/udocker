@@ -333,8 +333,9 @@ une heure.
 
 Mesure du 13/12 02:05 (premier rafraîchissement planifié, session de 120 min
 sans fuite) : `oldcid` réécrit 11 s après le démarrage, nouvelle session
-`ls3c4p443…`, adresse publique inchangée. Le log du watchdog est horodaté (UTC), ce qui
-permet de vérifier la cadence :
+`ls3c4p443…`, adresse publique inchangée.
+
+Le log du watchdog est horodaté (UTC), ce qui permet de vérifier la cadence :
 
 ```bash
 tail -5 ~/rudocker-watchdog.log
