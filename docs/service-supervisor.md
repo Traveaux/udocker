@@ -166,7 +166,7 @@ Le champ `max_fds` (par service) donne au watchdog un second signal :
 services:
   earnapp:
     container: "earnapp"
-    max_fds: 48           # 0 ou absent = pas de limite
+    max_fds: 96           # 0 ou absent = pas de limite
 ```
 
 - le watchdog compte les descripteurs ouverts du processus invité **et de ses
@@ -182,24 +182,25 @@ services:
 
 La confirmation sur deux passes existe parce qu'un client légitime ouvre des
 sockets en rafale : EarnApp mesuré au repos tient 4 à 7 sockets (31 à 35
-descripteurs) et monte à 14 sockets (41 descripteurs) pendant quelques
-secondes quand il sert du trafic. Un pic isolé ne doit donc pas tuer un
+descripteurs) et monte à 27 sockets (54 descripteurs) pendant moins d'une
+minute quand il sert du trafic. Un pic isolé ne doit donc pas tuer un
 processus sain ; une fuite, elle, ne redescend pas.
 
 Le seuil est **par service** et non global : un serveur web légitime peut
 ouvrir beaucoup de descripteurs (Nextcloud avec ses processus Apache), alors
 qu'un client Node.js en ouvre quelques dizaines en bon état. Mesures de
 référence sur le téléphone : 15 à 123 descripteurs pour les services sains,
-**31 à 35 pour EarnApp en bonne santé** (pic mesuré : 41), 258 à 292 au moment
-où le watchdog le reprenait, 11 228 après 29 h de fuite.
+**31 à 35 pour EarnApp en bonne santé** (pic mesuré en service : 54), 258 à
+292 au moment où le watchdog le reprenait, 11 228 après 29 h de fuite.
 
 **Le seuil doit être proche de la mesure saine, pas arbitrairement haut.**
 Avec `max_fds: 256`, EarnApp restait dégradé pendant ~2 h 30 avant d'être
 redémarré : le tableau de bord ne comptait qu'environ 10 h de connexion par
-jour. La fuite ajoute ~2 à 8 descripteurs par minute une fois la connexion
-perdue : avec `max_fds: 48`, la reprise tombe 5 à 8 minutes après la perte,
-contre plus de 10 minutes avec 64. Un seuil trop bas (par exemple 40)
-redémarrerait sur le pic légitime de 41.
+jour. La fuite ajoute 2 à 8 descripteurs par minute une fois la connexion
+perdue : avec `max_fds: 96`, la reprise tombe une dizaine de minutes après la
+perte, contre plus de 20 minutes avec 128. Le seuil doit rester **au-dessus
+des pics de service** (54 mesurés) : un seuil à 48 redémarrait le client au
+milieu d'une rafale de trafic, ce qui interrompt les transferts en cours.
 
 ```bash
 # Mesurer la baseline avant de fixer le seuil (fds et sockets).
