@@ -489,6 +489,9 @@ processus ; adresse publique toutes les 5 min ; heartbeat cron pour détecter
 un gel d'Android) a été retirée le 13/12 à 04:07, crontab comprise. Les traces
 restantes sont `~/rudocker-watchdog.log` et `~/earnapp/etc/oldcid`.
 
+Confirmé par l'utilisateur le 26/12 : **23 h 40 en ligne** sur 24 h, contre
+~10 h avant le changement.
+
 Les logs de service sont désormais bornés (rotation *copytruncate*, 10 Mio
 par défaut, voir [service-supervisor.md](service-supervisor.md#rotation-des-logs)) :
 c'est ce qui manquait pour un fonctionnement 24/7 sur un stockage partagé.
@@ -500,5 +503,30 @@ c'est ce qui manquait pour un fonctionnement 24/7 sur un stockage partagé.
   La consommation réelle (64 Mo, ~7 %) rend les quotas inutiles.
 - **Android peut tuer Termux** : conserver le wake-lock et l'autostart
   Termux:Boot déjà utilisés par les autres services.
+- **SSH après un redémarrage** : `~/.termux/boot/rudocker-services` démarre
+  `crond` et les services, `~/.termux/boot/tailscale.sh` démarre `tailscaled`,
+  mais **`sshd` n'est pas dans les scripts de boot**. Après un redémarrage
+  Android, ouvrir Termux et lancer :
+
+  ```bash
+  export PATH=$PREFIX/bin:$PATH
+  pgrep -x sshd >/dev/null || sshd
+  pgrep -x tailscaled >/dev/null || ~/.termux/boot/tailscale.sh
+  pgrep -x crond >/dev/null || ~/.termux/boot/rudocker-services
+  ```
+
+  Pour que `sshd` revienne tout seul :
+
+  ```bash
+  cat > ~/.termux/boot/sshd <<'EOF'
+  #!/data/data/com.termux/files/usr/bin/bash
+  export PATH="$PREFIX/bin:$PATH"
+  pgrep -x sshd >/dev/null || sshd
+  EOF
+  chmod +x ~/.termux/boot/sshd
+  ```
+
+  Vérifier aussi que **Termux:Boot** n'est pas exclue de l'optimisation de
+  batterie (Samsung : Batterie > Limites d'utilisation en arrière-plan).
 - **proot** : si une future version d'EarnApp utilise un appel système filtré
   par le seccomp Android, le test de démarrage le dira immédiatement.
