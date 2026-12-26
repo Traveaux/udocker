@@ -38,7 +38,8 @@ explicite, jamais de repli silencieux.
 | Limites dures | Degraded | Degraded | Degraded (watchdog) | Kernel | Kernel si cgroups v2 |
 | Overlay CoW | Degraded | Degraded | Degraded | Degraded | Kernel si overlayfs |
 | Réseau isolé | Unavailable | Unavailable | Unavailable | Unavailable | Unavailable |
-| Ports < 1024 | Unavailable | Unavailable | Unavailable | Unavailable | Kernel |
+| Publication `hôte≠conteneur` | Emulated (proxy) | Emulated (proxy) | Emulated (proxy) | Emulated (proxy) | Emulated (proxy) |
+| Ports hôte < 1024 | Unavailable | Unavailable | Unavailable | Unavailable | Kernel |
 | API Docker / Wings | Kernel | Kernel | Kernel | Kernel | Kernel |
 
 ¹ Seuls les binds dont le chemin hôte est identique au chemin conteneur sont
@@ -79,6 +80,12 @@ refusé avec un message demandant proot ou le palier natif.
   euid 0 + `CAP_SYS_ADMIN`), permettant `mknod`, ports < 1024, uid/gid réels
   et overlayfs.
 
+`rudocker build` (instruction `RUN`) utilise le même ordonnanceur : il résout
+le palier avec `tier::resolve(auto)` et exécute le `RUN` via `native` (paliers
+2/3/4), `proot` (palier 1) ou `direct` (palier 0) ; si aucun backend n'est
+disponible, l'échec est explicite. Le palier 0 avertit que le `RUN` voit les
+chemins absolus de l'hôte.
+
 ## Pourquoi ces limites
 
 - Sans namespaces ni ptrace (palier 0), un processus utilisateur ne peut pas
@@ -91,8 +98,18 @@ refusé avec un message demandant proot ou le palier natif.
   session (systemd `Delegate=yes`, scope utilisateur) les a délégués : un
   simple droit de `mkdir` ne suffit pas, la sonde vérifie que les fichiers de
   contrôle existent et sont inscriptibles.
-- Le réseau reste partagé avec l'hôte à tous les paliers (pas de netns ni de
-  proxy dans cette version) ; les conflits de ports sont détectés au start.
+- Le réseau (netns, routage, sortie) reste partagé avec l'hôte à tous les
+  paliers : aucun netns isolé n'est créé. En revanche, publier un port avec
+  `host_port ≠ container_port` fonctionne à tous les paliers via un proxy
+  userspace TCP/UDP (`rudocker-network`) qui écoute sur `0.0.0.0:<host_port>`
+  et relaie vers `127.0.0.1:<container_port>` : dans le démon la tâche proxy
+  vit dans le processus démon et est annulée à stop/kill/remove/restart ; dans
+  `compose up` (chemin CLI local) un helper détaché `rudocker __net-proxy`
+  s'arrête quand le PID conteneur meurt. Si `host_port == container_port`,
+  aucun proxy n'est nécessaire (le processus invité binde directement le port
+  dans le réseau partagé). Les collisions sont contrôlées au start. Comme le
+  réseau est partagé, le port conteneur reste aussi joignable directement sur
+  l'hôte et le conteneur n'a pas de NAT sortant dédié.
 
 ## Vérifier sur un hôte
 

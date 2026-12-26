@@ -139,8 +139,9 @@ async fn ensure_service_image(
     Ok(img)
 }
 
-/// Ports compose "H:C", "C", "IP:H:C" (+/proto). Retourne (binds? non, ports hôtes).
-fn parse_compose_ports(ports: &[String]) -> Result<Vec<u16>> {
+/// Ports compose "H:C", "C", "IP:H:C" (+/proto) → correspondance publiée.
+fn parse_compose_ports(ports: &[String]) -> Result<Vec<rudocker_network::PublishedPort>> {
+    let low_ok = rudocker_runtime::tier::can_bind_low_ports();
     let mut out = Vec::new();
     for p in ports {
         let (mapping, proto) = match p.split_once('/') {
@@ -151,22 +152,26 @@ fn parse_compose_ports(ports: &[String]) -> Result<Vec<u16>> {
             anyhow::bail!("port '{p}' : proto tcp|udp");
         }
         let parts: Vec<&str> = mapping.split(':').collect();
-        let host = match parts.len() {
+        let (host, container) = match parts.len() {
             1 => continue, // conteneur seul : rien à publier (réseau partagé).
-            2 => parts[0],
-            3 => parts[1],
+            2 => (parts[0], parts[1]),
+            3 => (parts[1], parts[2]),
             _ => anyhow::bail!("port '{p}' : format [ip:]host:conteneur"),
         };
-        let n: u16 = host
+        let host_port: u16 = host
             .parse()
             .map_err(|_| anyhow::anyhow!("port hôte invalide dans '{p}'"))?;
-        if n < 1024 {
-            anyhow::bail!("port {n} <1024 indisponible en rootless");
+        let container_port: u16 = container
+            .parse()
+            .map_err(|_| anyhow::anyhow!("port conteneur invalide dans '{p}'"))?;
+        if host_port < 1024 && !low_ok {
+            anyhow::bail!("port {host_port} <1024 indisponible sans root (palier 4 requis)");
         }
-        if proto == "tcp" && !rudocker_network::tcp_v4_free(n) {
-            anyhow::bail!("port {n} déjà alloué sur l'hôte");
-        }
-        out.push(n);
+        out.push(rudocker_network::PublishedPort {
+            host_port,
+            container_port,
+            proto: proto.to_string(),
+        });
     }
     Ok(out)
 }
@@ -304,7 +309,7 @@ pub(crate) async fn cmd_compose_up(
             stop_remove_local(root, &conn0, &old.id).await?;
         }
         let env = rudocker_compose::resolve_env(svc, &loaded.dir, &loaded.vars)?;
-        let ports = parse_compose_ports(&svc.ports.clone().unwrap_or_default())?;
+        let published_ports = parse_compose_ports(&svc.ports.clone().unwrap_or_default())?;
         let mut binds = Vec::new();
         for v in svc.volumes.clone().unwrap_or_default() {
             binds.push(resolve_volume(root, &loaded.dir, &loaded.project, &v)?);
@@ -351,7 +356,13 @@ pub(crate) async fn cmd_compose_up(
             restart_max: 0,
             resources: serde_json::Value::Null,
             tty: false,
-            ports,
+            ports: {
+                let mut v: Vec<u16> = published_ports.iter().map(|p| p.host_port).collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            },
+            published_ports: published_ports.clone(),
             healthcheck: compose_healthcheck(svc),
         };
         let backend = effective_backend(root, "auto")?;
@@ -422,6 +433,24 @@ async fn start_detached_local(
     if argv.is_empty() {
         argv.push("/bin/sh".to_string());
     }
+    // Contrôle/convivialité des ports composés avant lancement (le helper
+    // proxy les relie aux ports conteneur quand hôte ≠ conteneur).
+    if !exec.published_ports.is_empty() {
+        let low_ok = rudocker_runtime::tier::can_bind_low_ports();
+        for p in &exec.published_ports {
+            if p.host_port < 1024 && !low_ok {
+                anyhow::bail!("port {} <1024 indisponible sans root", p.host_port);
+            }
+            let free = if p.proto == "udp" {
+                rudocker_network::udp_v4_free(p.host_port)
+            } else {
+                rudocker_network::tcp_v4_free(p.host_port)
+            };
+            if !free {
+                anyhow::bail!("port {} ({}) déjà alloué sur l'hôte", p.host_port, p.proto);
+            }
+        }
+    }
     if crate::is_oci_backend(backend) {
         use rudocker_runtime::oci;
         let bin =
@@ -470,6 +499,7 @@ async fn start_detached_local(
                 }
             };
         finish_started(root, conn, id, pid, &started)?;
+        spawn_proxy_helpers(exec, pid)?;
         return Ok(());
     }
     let spec = lifecycle::SpawnSpec {
@@ -491,7 +521,32 @@ async fn start_detached_local(
     let (pid, started, _writer) = lifecycle::spawn_detached(root, id, &spec, &default_children)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    finish_started(root, conn, id, pid, &started)
+    finish_started(root, conn, id, pid, &started)?;
+    spawn_proxy_helpers(exec, pid)
+}
+
+/// Lance les helpers `__net-proxy` détachés pour les mappings hôte ≠ conteneur.
+fn spawn_proxy_helpers(exec: &rudocker_daemon::models::ExecConfig, pid: u32) -> Result<()> {
+    let exe = std::env::current_exe().map_err(|e| anyhow::anyhow!("exe rudocker : {e}"))?;
+    for p in &exec.published_ports {
+        if !p.needs_proxy() {
+            continue;
+        }
+        let child = std::process::Command::new(&exe)
+            .arg("__net-proxy")
+            .arg(pid.to_string())
+            .arg(&p.proto)
+            .arg(p.host_port.to_string())
+            .arg(p.container_port.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("spawn proxy port {} : {e}", p.host_port))?;
+        // Détaché : on ne wait pas ; le helper sort quand le PID conteneur meurt.
+        drop(child);
+    }
+    Ok(())
 }
 
 fn finish_started(

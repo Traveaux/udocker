@@ -47,6 +47,8 @@ pub(crate) struct AppState {
     restarts: Arc<Mutex<HashMap<String, Vec<std::time::Instant>>>>,
     /// Santé healthcheck par conteneur (Phase 7).
     health: Arc<Mutex<HashMap<String, models::HealthState>>>,
+    /// Tâches proxy des ports publiés (hôte ≠ conteneur), annulées à l'arrêt.
+    proxies: Arc<Mutex<HashMap<String, Vec<tokio::task::AbortHandle>>>>,
 }
 
 /// Enregistre un événement (historique + live, best-effort).
@@ -668,6 +670,92 @@ pub(crate) fn spawn_spec_for(
         argv: exec.final_argv(),
     }
 }
+/// Annule les proxies de ports publiés d'un conteneur (idempotent).
+fn abort_proxies(state: &AppState, id: &str) {
+    if let Ok(mut map) = state.proxies.lock() {
+        if let Some(handles) = map.remove(id) {
+            for h in handles {
+                h.abort();
+            }
+        }
+    }
+}
+
+/// Vérifie les collisions de ports et réserve les proxys nécessaires
+/// (hôte ≠ conteneur). Refus explicite si un port <1024 est demandé hors root.
+async fn prepare_published_ports(
+    exec: &models::ExecConfig,
+) -> Result<Vec<rudocker_network::BoundProxy>, String> {
+    let low_ok = rudocker_runtime::tier::can_bind_low_ports();
+    if exec.published_ports.is_empty() {
+        for port in &exec.ports {
+            if *port < 1024 && !low_ok {
+                return Err(format!(
+                    "port {port} <1024 indisponible sans root (palier 4 requis)"
+                ));
+            }
+            if !rudocker_network::tcp_v4_free(*port) {
+                return Err(format!(
+                    "port {port} déjà alloué sur l'hôte (réseau partagé)"
+                ));
+            }
+        }
+        return Ok(Vec::new());
+    }
+    for p in &exec.published_ports {
+        if p.host_port < 1024 && !low_ok {
+            return Err(format!(
+                "port hôte {} <1024 indisponible sans root (palier 4 requis)",
+                p.host_port
+            ));
+        }
+        let free = if p.proto == "udp" {
+            rudocker_network::udp_v4_free(p.host_port)
+        } else {
+            rudocker_network::tcp_v4_free(p.host_port)
+        };
+        if !free {
+            return Err(format!(
+                "port {} ({}) déjà alloué sur l'hôte (réseau partagé)",
+                p.host_port, p.proto
+            ));
+        }
+    }
+    let mut bound = Vec::new();
+    for p in &exec.published_ports {
+        if p.needs_proxy() {
+            let b = rudocker_network::bind_proxy(p)
+                .await
+                .map_err(|e| e.to_string())?;
+            bound.push(b);
+        }
+    }
+    Ok(bound)
+}
+
+/// Démarre les proxys réservés et les rattache au PID du conteneur.
+fn start_published_proxies(
+    state: &AppState,
+    id: &str,
+    pid: u32,
+    bound: Vec<rudocker_network::BoundProxy>,
+) {
+    let handles: Vec<tokio::task::AbortHandle> = bound
+        .into_iter()
+        .map(|b| rudocker_network::spawn_bound_proxy(b, pid).abort_handle())
+        .collect();
+    if handles.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = state.proxies.lock() {
+        if let Some(old) = map.insert(id.to_string(), handles) {
+            for h in old {
+                h.abort();
+            }
+        }
+    }
+}
+
 /// Factorisation du démarrage (handler start + moniteur restart).
 /// Enregistre l'événement start et lève le marqueur d'arrêt manuel.
 /// NOTE Send : aucune connexion SQLite n'est tenue à travers un await
@@ -680,17 +768,15 @@ pub(crate) async fn start_row(
 ) -> Result<(), Response> {
     let exec = load_exec(row);
     let backend = backend_for_row(state, row)?;
-    // Ports demandés : conflit = 500 façon Docker (réseau partagé hôte).
-    for port in &exec.ports {
-        if !rudocker_network::tcp_v4_free(*port) {
-            return Err(err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("port {port} déjà alloué sur l'hôte (réseau partagé)"),
-            ));
-        }
-    }
+    abort_proxies(state, &row.id);
+    // Ports demandés : conflit = 500 façon Docker (réseau partagé hôte),
+    // proxy userspace réservé pour les mappings hôte ≠ conteneur.
+    let bound_proxies = match prepare_published_ports(&exec).await {
+        Ok(b) => b,
+        Err(e) => return Err(err(StatusCode::INTERNAL_SERVER_ERROR, e)),
+    };
     if is_oci_backend(&backend) {
-        return start_row_oci(state, row, &exec, &backend).await;
+        return start_row_oci(state, row, &exec, &backend, bound_proxies).await;
     }
     let spec = spawn_spec_for(state, row, &exec, backend);
     match lifecycle::spawn_detached(&state.root, &row.id, &spec, &state.children).await {
@@ -708,6 +794,7 @@ pub(crate) async fn start_row(
             if let Ok(mut m) = state.manual_stops.lock() {
                 m.remove(&row.id);
             }
+            start_published_proxies(state, &row.id, pid, bound_proxies);
             record_event(
                 state,
                 models::EventRecord::container("start", &row.id, &row.image_reference),
@@ -725,6 +812,7 @@ async fn start_row_oci(
     row: &rudocker_state::ContainerRow,
     exec: &models::ExecConfig,
     backend: &str,
+    bound_proxies: Vec<rudocker_network::BoundProxy>,
 ) -> Result<(), Response> {
     use rudocker_runtime::oci;
     let bin = oci::find_named(backend).ok_or_else(|| {
@@ -808,6 +896,7 @@ async fn start_row_oci(
             if let Ok(mut m) = state.manual_stops.lock() {
                 m.remove(&row.id);
             }
+            start_published_proxies(state, &row.id, pid, bound_proxies);
             record_event(
                 state,
                 models::EventRecord::container("start", &row.id, &row.image_reference),
@@ -859,6 +948,7 @@ async fn container_stop(
         None => 143,
     };
     let _ = rudocker_state::set_exited(&conn, &row.id, code);
+    abort_proxies(&state, &row.id);
     if let Ok(mut m) = state.manual_stops.lock() {
         m.insert(row.id.clone());
     }
@@ -892,6 +982,7 @@ async fn container_kill(
     }
     let sig = lifecycle::parse_signal(q.get("signal").map(String::as_str).unwrap_or("SIGKILL"));
     let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), sig);
+    abort_proxies(&state, &row.id);
     // Laisse le reap à inspect/stop/wait (exit code réel).
     if let Ok(mut m) = state.manual_stops.lock() {
         m.insert(row.id.clone());
@@ -968,6 +1059,7 @@ async fn container_remove(
             lifecycle::oci_delete(&bin, &row.id).await;
         }
     }
+    abort_proxies(&state, &row.id);
     let _ = rudocker_core::container::remove_container_tree(&state.root, &row.id);
     let _ = rudocker_state::remove_container(&conn, &row.id);
     if let Ok(mut h) = state.stdin_handles.lock() {
@@ -1557,6 +1649,7 @@ pub async fn serve(root: PathBuf) -> Result<(), String> {
         manual_stops: Arc::new(Mutex::new(HashSet::new())),
         restarts: Arc::new(Mutex::new(HashMap::new())),
         health: Arc::new(Mutex::new(HashMap::new())),
+        proxies: Arc::new(Mutex::new(HashMap::new())),
     });
     // Moniteur restart policies (Phase 4) + healthchecks (Phase 7).
     tokio::spawn(ops::restart_monitor(app_state.clone()));

@@ -145,14 +145,17 @@ Détail : [docs/service-supervisor.md](docs/service-supervisor.md).
 ## Dégradés connus (documentés, pas cachés)
 
 - Limites CPU/RAM **soft** sans cgroups délégués ; watchdog uniquement si délégués.
-- Réseau = hôte partagé (pas d'isolation, pas de proxy) ; ports <1024 refusés ;
-  conflits détectés au start (500 `port déjà alloué`).
+- Réseau = hôte partagé (pas d'isolation netns/NAT sortant) ; ports publiés
+  `hôte≠conteneur` relayés par proxy userspace TCP/UDP (`hôte → 127.0.0.1:
+  conteneur`, processus démon ou helper `__net-proxy` pour compose) ; ports
+  hôte <1024 refusés hors root ; conflits détectés au start (500).
 - `t=-1` (stop infini Docker) capé à 30 s ; SIGTERM peu propagé sous proot.
 - Attach non-TTY : stdout/stderr fusionnés (framés stream 1) ; pas de vrai pty
   (TTY = framing brut, suffisant pour Wings/xterm.js).
 - Exec ids en mémoire (perdus au redémarrage) ; events idem (1000 derniers).
 - Build : 1 couche squashée, pas de cache, pas de multi-stage (dernier FROM),
-  pas de `.dockerignore`, RUN sous proot/bwrap uniquement.
+  pas de `.dockerignore` ; RUN via le backend résolu par palier (`native` 2/3/4,
+  `proot` 1, `direct` 0 dégradé).
 - Overlayfs : tentative CoW, repli copie hardlinks (×100 mesuré sur busybox).
 - `setup` réseau (proot/busybox) : un téléchargement, ensuite offline OK.
 - `rudocker start/stop` ne pilotent pas les conteneurs lancés hors démon
@@ -162,9 +165,9 @@ Détail : [docs/service-supervisor.md](docs/service-supervisor.md).
 
 ```
 crates/core     registry OCI + extraction (whiteouts) + store + image config
-crates/runtime  proot/bwrap/OCI(crun…), détection hôte, spec OCI, busybox distant
+crates/runtime  paliers 0..4 (direct/proot/natif/cgroups/root), bwrap/OCI, spec OCI
 crates/state    SQLite (images, conteneurs, lifecycle, restart, config)
-crates/network  ports (parse, conflit), volumes logiques
+crates/network  ports (parse, conflit, proxy userspace TCP/UDP), réseaux logiques
 crates/daemon   axum sur socket Unix (routes ci-dessus + stats/events/health)
 crates/build    Dockerfile (FROM/RUN/COPY/ADD/ENV/… + HEALTHCHECK)
 crates/compose  compose (parse/order/env/interpolation + up/down/ps/logs)

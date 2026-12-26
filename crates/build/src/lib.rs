@@ -493,17 +493,26 @@ where
     }
     let mut build_args: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
-    // Backend RUN : proot embarqué/PATH sinon bwrap (pas d'OCI ici, documenté).
-    let backend = if rudocker_runtime::proot::find_proot(root).is_some() {
-        "proot"
-    } else if rudocker_runtime::bwrap::find_bwrap().is_some() {
-        "bwrap"
-    } else {
-        return Err(BuildError::Build(
-            "RUN exige proot (`setup --install-proot`) ou bwrap".to_string(),
-        ));
+    // Backend RUN : résolu par les paliers de privilèges (auto = plus haut
+    // palier disponible : natif userns/root, sinon proot, sinon direct dégradé).
+    let (build_tier, build_kind) = rudocker_runtime::tier::resolve(root, "auto")
+        .map_err(|e| BuildError::Build(format!("backend RUN : {e}")))?;
+    let backend = match build_kind {
+        rudocker_runtime::BackendKind::Proot => "proot",
+        rudocker_runtime::BackendKind::Native => "native",
+        rudocker_runtime::BackendKind::Direct => "direct",
+        other => {
+            return Err(BuildError::Build(format!(
+                "backend RUN '{other}' non supporté pour build (native|proot|direct)"
+            )))
+        }
     }
     .to_string();
+    if build_tier == rudocker_runtime::Tier::Direct {
+        on_step(
+            "avertissement: palier 0 (direct) pour RUN — sans isolation, les chemins absolus voient l'hôte",
+        );
+    }
     for instr in &instrs {
         match instr {
             Instr::From { .. } => {}
@@ -552,7 +561,9 @@ where
                 let vars = env_map(&cfg, &build_args);
                 let cmd: Vec<String> = cmd.iter().map(|c| expand_vars(c, &vars)).collect();
                 on_step(&format!("RUN {}", cmd.join(" ")));
-                let code = run_in_rootfs(root, backend.as_str(), &work_root, &cfg, &cmd).await?;
+                let code =
+                    run_in_rootfs(root, build_tier, backend.as_str(), &work_root, &cfg, &cmd)
+                        .await?;
                 if code != 0 {
                     return Err(BuildError::Build(format!("RUN exit {code}")));
                 }
@@ -733,6 +744,7 @@ async fn add_from_context(
 
 async fn run_in_rootfs(
     root: &Path,
+    tier: rudocker_runtime::Tier,
     backend: &str,
     work_root: &Path,
     cfg: &BuildConfig,
@@ -745,25 +757,66 @@ async fn run_in_rootfs(
         Some(cfg.workdir.clone())
     };
     let emulate_root = cfg.user == "root" || cfg.user == "0" || cfg.user.is_empty();
-    if backend == "proot" {
-        let opts = rudocker_runtime::proot::ProotOptions {
-            binds: vec![],
-            workdir,
-            emulate_root,
-            env,
-        };
-        rudocker_runtime::proot::run(root, work_root, &opts, cmd)
-            .await
-            .map_err(|e| BuildError::Build(e.to_string()))
+    let user = if cfg.user.is_empty() {
+        "root".to_string()
     } else {
-        let opts = rudocker_runtime::bwrap::BwrapOptions {
-            binds: vec![],
-            workdir,
-            env,
-        };
-        rudocker_runtime::bwrap::run(work_root, &opts, cmd)
-            .await
-            .map_err(|e| BuildError::Build(e.to_string()))
+        cfg.user.clone()
+    };
+    match backend {
+        "proot" => {
+            let opts = rudocker_runtime::proot::ProotOptions {
+                binds: vec![],
+                workdir,
+                emulate_root,
+                env,
+            };
+            rudocker_runtime::proot::run(root, work_root, &opts, cmd)
+                .await
+                .map_err(|e| BuildError::Build(e.to_string()))
+        }
+        "direct" => {
+            let opts = rudocker_runtime::direct::DirectOptions {
+                binds: vec![],
+                workdir,
+                env,
+                user,
+                hostname: "rudocker-build".to_string(),
+            };
+            rudocker_runtime::direct::run(work_root, &opts, cmd)
+                .await
+                .map_err(|e| BuildError::Build(e.to_string()))
+        }
+        "native" => {
+            let exe = std::env::current_exe()
+                .map_err(|e| BuildError::Build(format!("exe rudocker : {e}")))?;
+            let opts = rudocker_runtime::native::NativeOptions {
+                rootfs: work_root.to_path_buf(),
+                cmd: cmd.to_vec(),
+                env,
+                workdir,
+                hostname: "rudocker-build".to_string(),
+                binds: vec![],
+                user,
+                tier,
+                id: format!("build-{}", std::process::id()),
+                resources: Default::default(),
+                no_new_privs: true,
+                readonly_rootfs: false,
+            };
+            rudocker_runtime::native::run_foreground(&exe, &opts)
+                .await
+                .map_err(|e| BuildError::Build(e.to_string()))
+        }
+        _ => {
+            let opts = rudocker_runtime::bwrap::BwrapOptions {
+                binds: vec![],
+                workdir,
+                env,
+            };
+            rudocker_runtime::bwrap::run(work_root, &opts, cmd)
+                .await
+                .map_err(|e| BuildError::Build(e.to_string()))
+        }
     }
 }
 

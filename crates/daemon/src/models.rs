@@ -202,6 +202,10 @@ pub struct ExecConfig {
     /// Ports hôtes demandés (PortBindings). Phase 6 : contrôle de collision.
     #[serde(default)]
     pub ports: Vec<u16>,
+    /// Correspondance complète hôte → conteneur (+ proto) pour le proxy
+    /// userspace des paliers sans netns (publiée par Docker `PortBindings`).
+    #[serde(default)]
+    pub published_ports: Vec<rudocker_network::PublishedPort>,
     /// Healthcheck (image ou create). Phase 7.
     #[serde(default)]
     pub healthcheck: Option<rudocker_core::image_config::HealthcheckCfg>,
@@ -248,6 +252,31 @@ impl ExecConfig {
                 }
             }
         }
+        let published_ports = body
+            .HostConfig
+            .as_ref()
+            .and_then(|h| h.PortBindings.as_ref())
+            .map(|pb| {
+                rudocker_network::published_ports_from_bindings(
+                    &serde_json::to_value(pb).unwrap_or(serde_json::Value::Null),
+                )
+            })
+            .unwrap_or_default();
+        let mut ports: Vec<u16> = if published_ports.is_empty() {
+            body.HostConfig
+                .as_ref()
+                .and_then(|h| h.PortBindings.as_ref())
+                .map(|pb| {
+                    rudocker_network::host_ports_from_bindings(
+                        &serde_json::to_value(pb).unwrap_or(serde_json::Value::Null),
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            published_ports.iter().map(|p| p.host_port).collect()
+        };
+        ports.sort_unstable();
+        ports.dedup();
         Self {
             env,
             binds,
@@ -284,16 +313,8 @@ impl ExecConfig {
                 .Healthcheck
                 .clone()
                 .or_else(|| image.Healthcheck.clone()),
-            ports: body
-                .HostConfig
-                .as_ref()
-                .and_then(|h| h.PortBindings.as_ref())
-                .map(|pb| {
-                    rudocker_network::host_ports_from_bindings(
-                        &serde_json::to_value(pb).unwrap_or(serde_json::Value::Null),
-                    )
-                })
-                .unwrap_or_default(),
+            ports,
+            published_ports,
         }
     }
 
@@ -384,6 +405,42 @@ mod tests {
         assert_eq!(body.Cmd.unwrap().len(), 2);
         let hc = body.HostConfig.unwrap();
         assert_eq!(hc.Mounts.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn create_body_port_bindings_vers_published_ports() {
+        let body: CreateBody = serde_json::from_value(serde_json::json!({
+            "Image": "busybox:latest",
+            "HostConfig": {
+                "PortBindings": {
+                    "8080/tcp": [{"HostPort": "18080"}],
+                    "53/udp": [{"HostPort": "15353"}]
+                }
+            }
+        }))
+        .unwrap();
+        let exec = ExecConfig::from_image_and_create(
+            &rudocker_core::image_config::ImageConfig::default(),
+            &body,
+        );
+        assert_eq!(
+            exec.published_ports,
+            vec![
+                rudocker_network::PublishedPort {
+                    host_port: 15353,
+                    container_port: 53,
+                    proto: "udp".into()
+                },
+                rudocker_network::PublishedPort {
+                    host_port: 18080,
+                    container_port: 8080,
+                    proto: "tcp".into()
+                },
+            ]
+        );
+        assert_eq!(exec.ports, vec![15353, 18080]);
+        assert!(exec.published_ports[0].needs_proxy());
+        assert!(exec.published_ports[1].needs_proxy());
     }
 
     #[test]

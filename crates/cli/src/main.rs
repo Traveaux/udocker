@@ -1724,6 +1724,36 @@ fn main() -> Result<()> {
                 }
                 rudocker_runtime::direct::init_helper(Path::new(&raw_args[2]));
             }
+            // Proxy de port publié autonome : `__net-proxy <pid> <proto> <host> <conteneur>`.
+            Some("__net-proxy") if raw_args.len() >= 6 => {
+                let parse = || -> Result<(u32, u16, u16)> {
+                    let pid: u32 = raw_args[2]
+                        .to_str()
+                        .unwrap_or("")
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("pid proxy invalide"))?;
+                    let host: u16 = raw_args[4]
+                        .to_str()
+                        .unwrap_or("")
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("port hôte proxy invalide"))?;
+                    let cont: u16 = raw_args[5]
+                        .to_str()
+                        .unwrap_or("")
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("port conteneur proxy invalide"))?;
+                    Ok((pid, host, cont))
+                };
+                let (pid, host, cont) = parse()?;
+                let proto = raw_args[3].to_str().unwrap_or("tcp").to_string();
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .context("runtime tokio proxy")?;
+                rt.block_on(rudocker_network::run_proxy_process(host, cont, &proto, pid))
+                    .map_err(|e| anyhow::anyhow!("proxy réseau : {e}"))?;
+                std::process::exit(0);
+            }
             _ => {}
         }
     }
