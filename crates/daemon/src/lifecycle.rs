@@ -49,11 +49,15 @@ pub fn open_fifo_rw(fifo: &Path) -> Result<std::fs::File, String> {
 
 #[derive(Debug, Clone)]
 pub struct SpawnSpec {
+    /// Identifiant conteneur (cgroup, hostname).
+    pub id: String,
     pub backend: String,
     pub rootfs: PathBuf,
     pub binds: Vec<(String, String)>,
     pub workdir: Option<String>,
     pub emulate_root: bool,
+    pub user: String,
+    pub limits: rudocker_runtime::native::NativeResources,
     pub env: Vec<(String, String)>,
     pub argv: Vec<String>,
 }
@@ -133,9 +137,42 @@ pub(crate) fn build_backend_argv(root: &Path, spec: &SpawnSpec) -> Result<Vec<St
             &opts,
             &spec.argv,
         ))
+    } else if spec.backend == "direct" {
+        let exe = std::env::current_exe().map_err(|e| format!("exe courant : {e}"))?;
+        let opts = rudocker_runtime::direct::DirectOptions {
+            binds: spec.binds.clone(),
+            workdir: spec.workdir.clone(),
+            env: spec.env.clone(),
+            user: spec.user.clone(),
+            hostname: spec.id.clone(),
+        };
+        rudocker_runtime::direct::helper_argv(&exe, &spec.rootfs, &opts, &spec.argv)
+    } else if spec.backend == "native" {
+        let tier = rudocker_runtime::tier::detect(root).selected;
+        if tier < rudocker_runtime::Tier::UserNs {
+            return Err(format!(
+                "backend native indisponible (palier actuel : {tier})"
+            ));
+        }
+        let exe = std::env::current_exe().map_err(|e| format!("exe courant : {e}"))?;
+        let opts = rudocker_runtime::native::NativeOptions {
+            rootfs: spec.rootfs.clone(),
+            cmd: spec.argv.clone(),
+            env: spec.env.clone(),
+            workdir: spec.workdir.clone(),
+            hostname: spec.id.clone(),
+            binds: spec.binds.clone(),
+            user: spec.user.clone(),
+            tier,
+            id: spec.id.clone(),
+            resources: spec.limits.clone(),
+            no_new_privs: true,
+            readonly_rootfs: false,
+        };
+        rudocker_runtime::native::helper_argv(&exe, &opts)
     } else {
         Err(format!(
-            "backend '{}' non supporté (proot|bwrap)",
+            "backend '{}' non supporté (proot|bwrap|direct|native)",
             spec.backend
         ))
     }

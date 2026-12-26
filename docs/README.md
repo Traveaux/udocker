@@ -2,6 +2,7 @@
 
 | Document | Contenu |
 |---|---|
+| [paliers.md](tiers.md) | Paliers de privilèges (0 direct → 4 root), matrice des capacités, replis et limites |
 | [termux-migration.md](termux-migration.md) | Migration d'un dépôt udocker 1.3.17 (Termux/Android) vers rudocker, pitfalls, cutover, nettoyage |
 | [service-supervisor.md](service-supervisor.md) | Superviseur : instances isolées, anti-doublon, autostart |
 | [performance-udocker-vs-rudocker.md](performance-udocker-vs-rudocker.md) | Mesures comparatives udocker 1.3.17 / rudocker sur le même téléphone |

@@ -473,6 +473,7 @@ async fn start_detached_local(
         return Ok(());
     }
     let spec = lifecycle::SpawnSpec {
+        id: id.to_string(),
         backend: backend.to_string(),
         rootfs,
         binds: exec.binds.clone(),
@@ -482,6 +483,8 @@ async fn start_detached_local(
             Some(exec.workdir.clone())
         },
         emulate_root: exec.user == "root" || exec.user == "0",
+        user: exec.user.clone(),
+        limits: rudocker_daemon::limits_from_resources(&exec.resources),
         env,
         argv,
     };

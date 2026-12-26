@@ -56,7 +56,7 @@ enum Command {
         /// Platform de l'image (défaut linux/amd64).
         #[arg(long, default_value = "linux/amd64")]
         platform: String,
-        /// Backend : auto|proot|bwrap|crun|runc|youki (défaut auto).
+        /// Backend : auto|direct|proot|native|bwrap|crun|runc|youki (défaut auto).
         #[arg(long, default_value = "auto")]
         backend: String,
         /// Mode offline : utilise le seed busybox embarqué, zéro réseau
@@ -89,7 +89,7 @@ enum Command {
         /// Supprime le conteneur après exécution (seulement si création auto).
         #[arg(long)]
         rm: bool,
-        /// Backend : auto|proot|bwrap|crun|runc|youki (défaut auto).
+        /// Backend : auto|direct|proot|native|bwrap|crun|runc|youki (défaut auto).
         #[arg(long, default_value = "auto")]
         backend: String,
         /// Platform si pull auto (défaut linux/amd64).
@@ -127,7 +127,7 @@ enum Command {
         /// Installe le busybox embarqué (<root>/bin/busybox) + seed rootfs offline.
         #[arg(long)]
         install_busybox: bool,
-        /// Backend à assigner (proot|bwrap|crun|runc|youki) — exige un conteneur.
+        /// Backend à assigner (auto|direct|proot|native|bwrap|crun|runc|youki) — exige un conteneur.
         #[arg(long)]
         execmode: Option<String>,
         /// Conteneur cible pour --execmode.
@@ -151,7 +151,7 @@ enum Command {
         /// User : root (émulation proot -0) ou ignoré sinon.
         #[arg(short = 'u', long = "user")]
         user: Option<String>,
-        /// Backend : auto|proot|bwrap|crun|runc|youki (défaut : celui du conteneur, sinon auto).
+        /// Backend : auto|direct|proot|native|bwrap|crun|runc|youki (défaut : celui du conteneur, sinon auto).
         #[arg(long, default_value = "auto")]
         backend: String,
     },
@@ -492,6 +492,7 @@ fn cmd_images(root: &Path, as_json: bool) -> Result<()> {
 
 fn cmd_doctor(root: &Path, as_json: bool) -> Result<()> {
     let report = rudocker_runtime::detect_environment(root);
+    let tier = rudocker_runtime::tier::detect(root);
     let sock = rudocker_daemon::socket_path(root);
     let bb = rudocker_core::busybox::status(root);
     if as_json {
@@ -500,6 +501,7 @@ fn cmd_doctor(root: &Path, as_json: bool) -> Result<()> {
             "socket": sock,
             "api_version": rudocker_daemon::API_VERSION,
             "report": report,
+            "tier": tier,
             "busybox": {
                 "remote_version": bb.remote_version,
                 "installed": bb.installed,
@@ -592,9 +594,44 @@ fn cmd_doctor(root: &Path, as_json: bool) -> Result<()> {
                 "non"
             }
         );
-        match report.best_backend {
-            Some(b) => println!("backend auto : {b} — {}", report.best_reason),
-            None => println!("backend auto : AUCUN — {}", report.best_reason),
+        println!("paliers de privilèges :");
+        println!(
+            "  actif   : {} (backend {})",
+            tier.selected.label(),
+            tier.active_backend
+        );
+        println!("  raison  : {}", tier.reason);
+        let f = &tier.features;
+        println!(
+            "  isolat. fs : {:?} | binds : {:?} | pidns : {:?} | uts/ipc : {:?}",
+            f.filesystem_isolation, f.binds, f.pid_namespace, f.uts_ipc
+        );
+        println!(
+            "  userns : {:?} | limites dures : {:?} | overlay CoW : {:?} | ports <1024 : {:?} | API Docker : {:?}",
+            f.user_namespace, f.hard_limits, f.overlay_cow, f.low_ports, f.docker_api
+        );
+        for info in &tier.tiers {
+            let mark = if info.active {
+                "→"
+            } else if info.available {
+                "✓"
+            } else {
+                "·"
+            };
+            println!(
+                "  {mark} palier {} {:<14} backend {:<6} {}",
+                info.number,
+                info.id,
+                info.backend,
+                if info.available {
+                    "disponible"
+                } else {
+                    "indisponible"
+                }
+            );
+        }
+        for w in &tier.warnings {
+            println!("  ! {w}");
         }
         if !report.warnings.is_empty() {
             println!("avertissements :");
@@ -652,15 +689,19 @@ pub(crate) fn parse_env_entry(s: &str) -> Result<(String, String)> {
 pub(crate) fn normalize_backend_flag(s: &str) -> Result<String> {
     match s.to_lowercase().as_str() {
         "auto" => Ok("auto".to_string()),
+        "direct" | "tier0" => Ok("direct".to_string()),
         "proot" | "p1" | "p2" => Ok("proot".to_string()),
+        "native" | "rnative" => Ok("native".to_string()),
         "bwrap" | "bubblewrap" => Ok("bwrap".to_string()),
         "crun" | "r1" | "r2" | "r3" => Ok("crun".to_string()),
         "runc" => Ok("runc".to_string()),
         "youki" => Ok("youki".to_string()),
         "fakechroot" | "singularity" => {
-            bail!("backend '{s}' : non implémenté (auto|proot|bwrap|crun|runc|youki)")
+            bail!("backend '{s}' : non implémenté (auto|direct|proot|native|bwrap|crun|runc|youki)")
         }
-        other => bail!("backend inconnu '{other}' (auto|proot|bwrap|crun|runc|youki)"),
+        other => {
+            bail!("backend inconnu '{other}' (auto|direct|proot|native|bwrap|crun|runc|youki)")
+        }
     }
 }
 
@@ -669,56 +710,16 @@ pub(crate) fn is_oci_backend(backend: &str) -> bool {
     matches!(backend, "crun" | "runc" | "youki")
 }
 
-/// Résout le backend effectif : explicite ou auto (proot d'abord, repli userns).
+/// Résout le backend effectif selon les paliers de privilèges.
+///
+/// `auto` choisit le palier le plus haut réellement disponible (root >
+/// userns+cgroups > userns > proot > direct). Un backend explicite n'est
+/// accepté que s'il est réellement disponible (aucun repli silencieux).
 pub(crate) fn effective_backend(root: &Path, flag: &str) -> Result<String> {
     let norm = normalize_backend_flag(flag)?;
-    if norm != "auto" {
-        if norm == "proot" && rudocker_runtime::proot::find_proot(root).is_none() {
-            bail!("backend proot demandé mais introuvable : `rudocker setup --install-proot`");
-        }
-        if norm == "bwrap"
-            && (rudocker_runtime::bwrap::find_bwrap().is_none()
-                || !rudocker_runtime::bwrap::userns_enabled())
-        {
-            bail!("backend bwrap demandé mais indisponible (binaire ou userns)");
-        }
-        if is_oci_backend(&norm) && rudocker_runtime::oci::find_named(&norm).is_none() {
-            bail!("backend {norm} demandé mais binaire absent dans PATH");
-        }
-        return Ok(norm);
-    }
-    let report = rudocker_runtime::detect_environment(root);
-    match report.best_backend {
-        Some(rudocker_runtime::BackendKind::Proot) => {
-            if rudocker_runtime::proot::find_proot(root).is_some() {
-                Ok("proot".to_string())
-            } else if rudocker_runtime::bwrap::find_bwrap().is_some()
-                && rudocker_runtime::bwrap::userns_enabled()
-            {
-                eprintln!("avertissement: auto voulait proot (absent), repli bwrap");
-                Ok("bwrap".to_string())
-            } else {
-                bail!("aucun backend : `rudocker setup --install-proot`");
-            }
-        }
-        Some(rudocker_runtime::BackendKind::Bwrap)
-        | Some(rudocker_runtime::BackendKind::Crun)
-        | Some(rudocker_runtime::BackendKind::Runc)
-        | Some(rudocker_runtime::BackendKind::Youki) => {
-            // Usems détecté sans proot : préfère crun si présent, sinon bwrap.
-            if let Some((_, name)) = rudocker_runtime::oci::find_oci_runtime() {
-                Ok(name)
-            } else if rudocker_runtime::bwrap::find_bwrap().is_some()
-                && rudocker_runtime::bwrap::userns_enabled()
-            {
-                Ok("bwrap".to_string())
-            } else {
-                bail!("backend userns détecté mais aucun exécutable (crun/bwrap) dispo");
-            }
-        }
-        Some(other) => bail!("backend auto {other} non exécutable"),
-        None => bail!("aucun backend : `rudocker setup --install-proot`"),
-    }
+    let (_, kind) =
+        rudocker_runtime::tier::resolve(root, &norm).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(kind.to_string())
 }
 
 async fn cmd_create(
@@ -841,7 +842,7 @@ fn cmd_prune(root: &Path, logs: bool, containers: bool, as_json: bool) -> Result
                 continue;
             }
             // Un conteneur en cours d'exécution garde son rootfs.
-            if !rudocker_runtime::proot::pids_for_rootfs(&rootfs).is_empty() {
+            if !rudocker_runtime::container_pids(&rootfs).is_empty() {
                 continue;
             }
             containers_freed += dir_size(&rootfs);
@@ -943,7 +944,7 @@ fn refresh_runtime_status(
 ) -> rudocker_state::ContainerRow {
     if row.backend == "proot" {
         let rootfs = rudocker_core::container::container_rootfs(root, &row.id);
-        if let Some(pid) = rudocker_runtime::proot::pid_for_rootfs(&rootfs) {
+        if let Some(pid) = rudocker_runtime::container_pid(&rootfs) {
             row.status = "running".to_string();
             row.pid = Some(pid);
         } else if !rootfs.is_dir() {
@@ -1137,9 +1138,9 @@ async fn cmd_setup(
         return Ok(());
     }
     if let Some(mode) = execmode {
-        let backend = normalize_backend_flag(mode)?;
+        let backend = effective_backend(root, mode)?;
         if backend == "auto" {
-            bail!("--execmode attend proot|bwrap|crun|runc|youki (pas auto)");
+            bail!("--execmode attend direct|proot|native|bwrap|crun|runc|youki (pas auto)");
         }
         let ident = container.ok_or_else(|| {
             anyhow::anyhow!("--execmode exige un conteneur : setup --execmode=proot <conteneur>")
@@ -1147,13 +1148,6 @@ async fn cmd_setup(
         let conn = rudocker_state::open(root)?;
         let row = rudocker_state::resolve_container(&conn, ident)?
             .ok_or_else(|| anyhow::anyhow!("conteneur '{ident}' introuvable"))?;
-        if backend == "proot" && rudocker_runtime::proot::find_proot(root).is_none() {
-            bail!("proot introuvable : `rudocker setup --install-proot` d'abord");
-        }
-        if crate::is_oci_backend(&backend) && rudocker_runtime::oci::find_named(&backend).is_none()
-        {
-            bail!("{backend} introuvable dans PATH");
-        }
         rudocker_state::set_container_backend(&conn, &row.id, &backend)?;
         // Met à jour aussi container.json.
         let mut spec = rudocker_core::container::load_spec(root, &row.id)?;
@@ -1371,9 +1365,9 @@ async fn cmd_run(
     }
     let emulate_root = user == Some("root") || user == Some("0");
     if let Some(u) = user {
-        if !emulate_root && !is_oci_backend(&backend) {
+        if !emulate_root && matches!(backend.as_str(), "proot" | "bwrap" | "direct") {
             eprintln!(
-                "avertissement: --user {u} ignoré hors OCI (seul 'root' est émulé sous proot)"
+                "avertissement: --user {u} ignoré sous {backend} (seul 'root' est émulé sous proot ; palier natif requis pour uid non-root)"
             );
         }
     }
@@ -1394,6 +1388,42 @@ async fn cmd_run(
             env: env_list,
         };
         rudocker_runtime::proot::run(root, &rootfs, &opts, &cmd)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+    } else if backend == "direct" {
+        let opts = rudocker_runtime::direct::DirectOptions {
+            binds,
+            workdir: workdir.map(str::to_string),
+            env: env_list,
+            user: user.unwrap_or("").to_string(),
+            hostname: id.clone(),
+        };
+        rudocker_runtime::direct::run(&rootfs, &opts, &cmd)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+    } else if backend == "native" {
+        let tier = rudocker_runtime::tier::detect(root).selected;
+        if tier < rudocker_runtime::Tier::UserNs {
+            bail!(
+                "backend native indisponible (palier actuel : {tier}) : activez les user namespaces ou installez proot"
+            );
+        }
+        let opts = rudocker_runtime::native::NativeOptions {
+            rootfs: rootfs.clone(),
+            cmd: cmd.clone(),
+            env: env_list,
+            workdir: workdir.map(str::to_string),
+            hostname: id.clone(),
+            binds,
+            user: user.unwrap_or("").to_string(),
+            tier,
+            id: id.clone(),
+            resources: Default::default(),
+            no_new_privs: true,
+            readonly_rootfs: false,
+        };
+        let exe = std::env::current_exe().context("chemin du binaire rudocker")?;
+        rudocker_runtime::native::run_foreground(&exe, &opts)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?
     } else if backend == "bwrap" {
@@ -1526,8 +1556,11 @@ async fn cmd_exec(
     // Backend : flag explicite > stocké > auto.
     let backend = if backend_flag != "auto" {
         effective_backend(root, backend_flag)?
-    } else if row.backend == "proot" || row.backend == "bwrap" {
-        row.backend.clone()
+    } else if matches!(
+        row.backend.as_str(),
+        "proot" | "bwrap" | "direct" | "native"
+    ) {
+        effective_backend(root, &row.backend)?
     } else {
         effective_backend(root, "auto")?
     };
@@ -1581,6 +1614,40 @@ async fn cmd_exec(
             .map_err(|e| anyhow::anyhow!("exec : {e}"))?
             .code()
             .unwrap_or(127)
+    } else if backend == "direct" {
+        let opts = rudocker_runtime::direct::DirectOptions {
+            binds,
+            workdir: workdir.map(str::to_string),
+            env: env_list,
+            user: user.unwrap_or("").to_string(),
+            hostname: row.id.clone(),
+        };
+        rudocker_runtime::direct::run(&rootfs, &opts, &cmd)
+            .await
+            .map_err(|e| anyhow::anyhow!("exec : {e}"))?
+    } else if backend == "native" {
+        let tier = rudocker_runtime::tier::detect(root).selected;
+        if tier < rudocker_runtime::Tier::UserNs {
+            bail!("backend native indisponible (palier actuel : {tier})");
+        }
+        let opts = rudocker_runtime::native::NativeOptions {
+            rootfs: rootfs.clone(),
+            cmd: cmd.clone(),
+            env: env_list,
+            workdir: workdir.map(str::to_string),
+            hostname: row.id.clone(),
+            binds,
+            user: user.unwrap_or("").to_string(),
+            tier,
+            id: row.id.clone(),
+            resources: Default::default(),
+            no_new_privs: true,
+            readonly_rootfs: false,
+        };
+        let exe = std::env::current_exe().context("chemin du binaire rudocker")?;
+        rudocker_runtime::native::run_foreground(&exe, &opts)
+            .await
+            .map_err(|e| anyhow::anyhow!("exec : {e}"))?
     } else if backend == "bwrap" {
         let opts = rudocker_runtime::bwrap::BwrapOptions {
             binds,
@@ -1636,8 +1703,38 @@ async fn cmd_exec(
     std::process::exit(code);
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Helpers internes (`__internal-init`, `__direct-exec`) : interceptés avant
+    // Clap et avant la création du runtime tokio. Le runtime natif fait `fork`
+    // dans un processus mono-thread (sinon interblocage possible).
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if raw_args.len() >= 3 {
+        match raw_args[1].to_str() {
+            Some("__internal-init") => {
+                #[cfg(unix)]
+                unsafe {
+                    libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+                }
+                rudocker_runtime::native::init_helper(Path::new(&raw_args[2]));
+            }
+            Some("__direct-exec") => {
+                #[cfg(unix)]
+                unsafe {
+                    libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+                }
+                rudocker_runtime::direct::init_helper(Path::new(&raw_args[2]));
+            }
+            _ => {}
+        }
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("runtime tokio")?
+        .block_on(run_cli())
+}
+
+async fn run_cli() -> Result<()> {
     // Rust ignore SIGPIPE : `println!` paniquerait sur `rudocker images | head`.
     // Comportement CLI standard = terminaison par SIGPIPE ; le démon, lui,
     // doit conserver SIG_IGN pour traiter EPIPE sans mourir.

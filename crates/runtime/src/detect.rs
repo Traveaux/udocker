@@ -146,7 +146,7 @@ pub fn detect_environment(root: &std::path::Path) -> EnvReport {
     }
     let proot_available = binaries.get("proot").map(|b| b.found).unwrap_or(false) || proot_embedded;
     if !proot_available {
-        warnings.push("proot absent (ni PATH ni ~/.rudocker/bin/proot) : prévoyez l'installation embarquée pour tenir la priorité Proot".to_string());
+        warnings.push("proot absent (ni PATH ni ~/.rudocker/bin/proot) : palier 1 indisponible (`rudocker setup --install-proot`)".to_string());
     }
 
     let (best_backend, best_reason) = pick_backend_inner(userns_enabled, &binaries, proot_embedded);

@@ -540,9 +540,9 @@ async fn run_health_test(
         args.extend(argv);
         return run_captured(&bin.to_string_lossy(), &args, timeout).await;
     }
-    // proot/bwrap : argv backend + capture.
+    // proot/bwrap/direct/natif : argv backend + capture.
     let backend = match super::backend_for_row(state, row) {
-        Ok(b) if b == "proot" || b == "bwrap" => b,
+        Ok(b) if !super::is_oci_backend(&b) => b,
         _ => return (1, "backend indisponible".to_string()),
     };
     let spec = super::spawn_spec_for(state, row, exec, backend);

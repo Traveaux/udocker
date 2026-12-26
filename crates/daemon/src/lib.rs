@@ -124,34 +124,12 @@ pub(crate) fn load_exec(row: &rudocker_state::ContainerRow) -> models::ExecConfi
     serde_json::from_str(&row.config_json).unwrap_or_default()
 }
 
-/// Backend effectif côté démon (miroir de la CLI : proot d'abord, repli userns).
+/// Backend effectif côté démon : palier le plus haut disponible (miroir CLI).
 #[allow(clippy::result_large_err)]
 pub(crate) fn pick_backend(root: &std::path::Path) -> Result<String, Response> {
-    let report = rudocker_runtime::detect_environment(root);
-    match report.best_backend {
-        Some(rudocker_runtime::BackendKind::Proot)
-            if rudocker_runtime::proot::find_proot(root).is_some() =>
-        {
-            Ok("proot".to_string())
-        }
-        _ => {
-            if let Some((_, name)) = rudocker_runtime::oci::find_oci_runtime() {
-                return Ok(name);
-            }
-            if rudocker_runtime::bwrap::find_bwrap().is_some()
-                && rudocker_runtime::bwrap::userns_enabled()
-            {
-                return Ok("bwrap".to_string());
-            }
-            if rudocker_runtime::proot::find_proot(root).is_some() {
-                return Ok("proot".to_string());
-            }
-            Err(err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "aucun backend : `rudocker setup --install-proot`",
-            ))
-        }
-    }
+    rudocker_runtime::tier::resolve(root, "auto")
+        .map(|(_, kind)| kind.to_string())
+        .map_err(|e| err(StatusCode::SERVICE_UNAVAILABLE, e))
 }
 
 /// Famille OCI ?
@@ -597,27 +575,69 @@ async fn container_start(State(state): State<Arc<AppState>>, Path(id): Path<Stri
         Err(e) => e,
     }
 }
-/// Backend stocké si valide et dispo, sinon auto (miroir CLI).
+/// Backend stocké si valide et dispo, sinon auto (paliers).
 #[allow(clippy::result_large_err)]
 pub(crate) fn backend_for_row(
     state: &AppState,
     row: &rudocker_state::ContainerRow,
 ) -> Result<String, Response> {
-    if row.backend == "proot" || row.backend == "bwrap" {
-        if row.backend == "proot" && rudocker_runtime::proot::find_proot(&state.root).is_none() {
-            return pick_backend(&state.root);
+    match row.backend.as_str() {
+        "direct" => Ok("direct".to_string()),
+        "native" => {
+            if rudocker_runtime::tier::resolve(&state.root, "native").is_ok() {
+                Ok("native".to_string())
+            } else {
+                pick_backend(&state.root)
+            }
         }
-        return Ok(row.backend.clone());
-    }
-    if is_oci_backend(&row.backend) {
-        if rudocker_runtime::oci::find_named(&row.backend).is_some() {
-            return Ok(row.backend.clone());
+        "proot" => {
+            if rudocker_runtime::proot::find_proot(&state.root).is_some() {
+                Ok("proot".to_string())
+            } else {
+                pick_backend(&state.root)
+            }
         }
-        return pick_backend(&state.root);
+        "bwrap" => {
+            if rudocker_runtime::bwrap::find_bwrap().is_some()
+                && rudocker_runtime::bwrap::userns_enabled()
+            {
+                Ok("bwrap".to_string())
+            } else {
+                pick_backend(&state.root)
+            }
+        }
+        b if is_oci_backend(b) => {
+            if rudocker_runtime::oci::find_named(b).is_some() {
+                Ok(row.backend.clone())
+            } else {
+                pick_backend(&state.root)
+            }
+        }
+        _ => pick_backend(&state.root),
     }
-    pick_backend(&state.root)
 }
-/// Construit le SpawnSpec proot/bwrap depuis une ligne conteneur + config.
+
+/// Ressources HostConfig → limites cgroups du backend natif.
+pub fn limits_from_resources(res: &serde_json::Value) -> rudocker_runtime::native::NativeResources {
+    let get_i64 = |keys: &[&str]| -> Option<i64> {
+        keys.iter()
+            .find_map(|k| res.get(*k).and_then(|v| v.as_i64()))
+    };
+    let get_u64 = |keys: &[&str]| -> Option<u64> {
+        keys.iter()
+            .find_map(|k| res.get(*k).and_then(|v| v.as_u64()))
+    };
+    rudocker_runtime::native::NativeResources {
+        memory_limit: get_i64(&["Memory"]),
+        memory_swap: get_i64(&["MemorySwap"]),
+        cpu_quota: get_i64(&["CpuQuota", "CPUQuota"]),
+        cpu_period: get_u64(&["CpuPeriod", "CPUPeriod"]),
+        cpu_shares: get_u64(&["CpuShares", "CPUShares"]),
+        pids_limit: get_i64(&["PidsLimit"]),
+    }
+}
+
+/// Construit le SpawnSpec proot/bwrap/direct/natif depuis une ligne conteneur + config.
 pub(crate) fn spawn_spec_for(
     state: &AppState,
     row: &rudocker_state::ContainerRow,
@@ -625,6 +645,7 @@ pub(crate) fn spawn_spec_for(
     backend: String,
 ) -> lifecycle::SpawnSpec {
     lifecycle::SpawnSpec {
+        id: row.id.clone(),
         backend,
         rootfs: rudocker_core::container::container_rootfs(&state.root, &row.id),
         binds: exec.binds.clone(),
@@ -634,6 +655,8 @@ pub(crate) fn spawn_spec_for(
             Some(exec.workdir.clone())
         },
         emulate_root: exec.user == "root" || exec.user == "0",
+        user: exec.user.clone(),
+        limits: limits_from_resources(&exec.resources),
         env: exec
             .env
             .iter()

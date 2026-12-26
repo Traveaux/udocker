@@ -269,7 +269,7 @@ fn ensure_container(
             &stored.meta.platform_arch,
         );
         let id = rudocker_core::generate_id();
-        let backend = spec.backend.clone().unwrap_or_else(|| "proot".to_string());
+        let backend = spec.backend.clone().unwrap_or_else(|| "auto".to_string());
         let cspec = rudocker_core::container::create_container(
             root,
             &id,
@@ -384,7 +384,7 @@ async fn start_one(
     let view = service_view(root, conn, svc)?;
     let rootfs = rudocker_core::container::container_rootfs(root, &view.cont.id);
     // Anti-doublon : un proot tourne déjà sur ce rootfs ?
-    let live = rudocker_runtime::proot::pids_for_rootfs(&rootfs);
+    let live = rudocker_runtime::container_pids(&rootfs);
     if !live.is_empty() {
         return Ok(ServiceOutcome::AlreadyRunning { pids: live });
     }
@@ -393,7 +393,7 @@ async fn start_one(
         return Ok(ServiceOutcome::Busy);
     };
     // Re-vérification sous verrou.
-    let live = rudocker_runtime::proot::pids_for_rootfs(&rootfs);
+    let live = rudocker_runtime::container_pids(&rootfs);
     if !live.is_empty() {
         return Ok(ServiceOutcome::AlreadyRunning { pids: live });
     }
@@ -428,7 +428,7 @@ async fn stop_one(
 ) -> Result<ServiceOutcome> {
     let view = service_view(root, conn, svc)?;
     let rootfs = rudocker_core::container::container_rootfs(root, &view.cont.id);
-    let pids = rudocker_runtime::proot::pids_for_rootfs(&rootfs);
+    let pids = rudocker_runtime::container_pids(&rootfs);
     if pids.is_empty() {
         rudocker_state::set_exited(conn, &view.cont.id, 0)?;
         return Ok(ServiceOutcome::NotRunning);
@@ -441,25 +441,25 @@ async fn stop_one(
     }
     let mut forced = false;
     for _ in 0..20 {
-        if rudocker_runtime::proot::pids_for_rootfs(&rootfs).is_empty() {
+        if rudocker_runtime::container_pids(&rootfs).is_empty() {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
     // 2. Le proot est toujours là : TERM puis KILL.
-    let remaining = rudocker_runtime::proot::pids_for_rootfs(&rootfs);
+    let remaining = rudocker_runtime::container_pids(&rootfs);
     if !remaining.is_empty() {
         forced = true;
         for p in &remaining {
             rudocker_runtime::proot::signal_pid(*p, rudocker_runtime::proot::SIGTERM);
         }
         for _ in 0..10 {
-            if rudocker_runtime::proot::pids_for_rootfs(&rootfs).is_empty() {
+            if rudocker_runtime::container_pids(&rootfs).is_empty() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
-        for p in rudocker_runtime::proot::pids_for_rootfs(&rootfs) {
+        for p in rudocker_runtime::container_pids(&rootfs) {
             rudocker_runtime::proot::signal_pid(p, rudocker_runtime::proot::SIGKILL);
         }
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -804,7 +804,7 @@ async fn watchdog_pass(root: &Path, base: u64, max: u64) -> Result<Vec<serde_jso
             Err(e) => eprintln!("[warn] rotation du log de {} : {e:#}", svc.name),
         }
         let rootfs = rudocker_core::container::container_rootfs(root, &view.cont.id);
-        let live = rudocker_runtime::proot::pids_for_rootfs(&rootfs);
+        let live = rudocker_runtime::container_pids(&rootfs);
         // Descripteurs ouverts par le service (processus invité + enfants).
         let fds = if live.is_empty() {
             0
@@ -965,9 +965,10 @@ pub(crate) fn cmd_service_ls(root: &Path, as_json: bool) -> Result<()> {
     let list = rudocker_state::list_services(&conn)?;
     let mut rows = Vec::new();
     for svc in &list {
-        let live = rudocker_runtime::proot::pids_for_rootfs(
-            &rudocker_core::container::container_rootfs(root, &svc.container),
-        );
+        let live = rudocker_runtime::container_pids(&rudocker_core::container::container_rootfs(
+            root,
+            &svc.container,
+        ));
         let cont_name = rudocker_state::resolve_container(&conn, &svc.container)?
             .and_then(|c| c.name)
             .unwrap_or_default();
@@ -1158,22 +1159,33 @@ async fn spawn_service(root: &Path, view: &ServiceView) -> Result<(u32, String)>
     if argv_cmd.is_empty() {
         argv_cmd.push("/bin/sh".to_string());
     }
-    let backend = if view.cont.backend.is_empty() {
-        "proot".to_string()
+    let flag = if view.cont.backend.is_empty() {
+        "auto"
     } else {
-        view.cont.backend.clone()
+        view.cont.backend.as_str()
     };
+    let backend = crate::effective_backend(root, flag)?;
+    let workdir = if view.exec.workdir.is_empty() {
+        None
+    } else {
+        Some(view.exec.workdir.clone())
+    };
+    let env: Vec<(String, String)> = view
+        .exec
+        .env
+        .iter()
+        .filter_map(|e| {
+            e.split_once('=')
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+        })
+        .collect();
     let argv = match backend.as_str() {
         "proot" => {
             let bin = rudocker_runtime::proot::find_proot(root)
                 .ok_or_else(|| anyhow::anyhow!("proot introuvable (setup --install-proot)"))?;
             let opts = rudocker_runtime::proot::ProotOptions {
                 binds: view.exec.binds.clone(),
-                workdir: if view.exec.workdir.is_empty() {
-                    None
-                } else {
-                    Some(view.exec.workdir.clone())
-                },
+                workdir,
                 emulate_root: view.exec.user == "root" || view.exec.user == "0",
                 env: vec![],
             };
@@ -1184,16 +1196,49 @@ async fn spawn_service(root: &Path, view: &ServiceView) -> Result<(u32, String)>
                 .ok_or_else(|| anyhow::anyhow!("bwrap introuvable"))?;
             let opts = rudocker_runtime::bwrap::BwrapOptions {
                 binds: view.exec.binds.clone(),
-                workdir: if view.exec.workdir.is_empty() {
-                    None
-                } else {
-                    Some(view.exec.workdir.clone())
-                },
+                workdir,
                 env: vec![],
             };
             rudocker_runtime::bwrap::build_argv(&bin, &rootfs, &opts, &argv_cmd)
         }
-        other => bail!("backend '{other}' non supporté par le superviseur (proot|bwrap)"),
+        "direct" => {
+            let exe = std::env::current_exe().context("chemin du binaire rudocker")?;
+            let opts = rudocker_runtime::direct::DirectOptions {
+                binds: view.exec.binds.clone(),
+                workdir,
+                env,
+                user: view.exec.user.clone(),
+                hostname: view.cont.id.clone(),
+            };
+            rudocker_runtime::direct::helper_argv(&exe, &rootfs, &opts, &argv_cmd)
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+        }
+        "native" => {
+            let tier = rudocker_runtime::tier::detect(root).selected;
+            if tier < rudocker_runtime::Tier::UserNs {
+                bail!("backend native indisponible (palier actuel : {tier})");
+            }
+            let exe = std::env::current_exe().context("chemin du binaire rudocker")?;
+            let opts = rudocker_runtime::native::NativeOptions {
+                rootfs,
+                cmd: argv_cmd,
+                env,
+                workdir,
+                hostname: view.cont.id.clone(),
+                binds: view.exec.binds.clone(),
+                user: view.exec.user.clone(),
+                tier,
+                id: view.cont.id.clone(),
+                resources: Default::default(),
+                no_new_privs: true,
+                readonly_rootfs: false,
+            };
+            rudocker_runtime::native::helper_argv(&exe, &opts)
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+        }
+        other => bail!(
+            "backend '{other}' non supporté par le superviseur (auto|proot|bwrap|direct|native)"
+        ),
     };
     // Log : création si absent, append sinon.
     if let Some(parent) = view.log.parent() {

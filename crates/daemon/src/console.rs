@@ -368,12 +368,15 @@ fn exec_spawn_parts(
         rec.user.clone()
     };
     let spec = super::lifecycle::SpawnSpec {
+        id: row.id.clone(),
         backend,
         rootfs: rudocker_core::container::container_rootfs(&state.root, &row.id),
         binds: exec_cfg.binds.clone(),
         workdir,
         emulate_root: user == "root" || user == "0",
-        env: vec![],
+        user,
+        limits: Default::default(),
+        env: env.clone(),
         argv: rec.cmd.clone(),
     };
     let argv = super::lifecycle::build_backend_argv(&state.root, &spec)

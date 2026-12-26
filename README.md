@@ -53,16 +53,21 @@ rudocker build -t monapp:1.0 ./contexte
 Tout vit sous `~/.rudocker` (surchargé par `--repo` / `RUDOCKER_DIR`).
 `--json` global pour scripts. `rudocker doctor` diagnostique l'hôte.
 
-## Backends d'exécution (`--backend auto|proot|bwrap|crun|runc|youki`)
+## Paliers de privilèges (`--backend auto|direct|proot|native|bwrap|crun|runc|youki`)
 
-| Backend | Isolation | Quand |
-|---|---|---|
-| `proot` (défaut, embarqué) | aucune (émulation, `-0` = faux root) | partout, même sans namespaces |
-| `bwrap` | userns (pid/mount) | hôtes modernes sans proot |
-| `crun`/`runc`/`youki` | namespaces pid/mount/uts/ipc/user + **cgroups réels** | `userns` + binaire + (cgroups délégués pour limites) |
+| Palier | Backend | Isolation | Quand |
+|---|---|---|---|
+| 0 `direct` | `direct` | aucune (exécution dégradée, binds refusés) | dernier recours sans proot ni userns |
+| 1 `proot` | `proot` | traduction de chemins userspace (ptrace) | proot dispo (`setup --install-proot`) |
+| 2 `userns` | `native` | userns + mount/PID/UTS/IPC + `pivot_root` | `unshare(CLONE_NEWUSER)` autorisé |
+| 3 `userns_cgroup` | `native` | palier 2 + cgroups v2 délégués (limites dures) | contrôleurs réellement délégués |
+| 4 `root` | `native` | euid 0 + `CAP_SYS_ADMIN` (ports <1024, overlay, uid réels) | root complet |
+| — | `bwrap`/`crun`/`runc`/`youki` | OCI externe (userns) | binaire présent |
 
-`auto` = proot si dispo, sinon meilleur userns. Mémoire/CPU/pids appliqués
-via cgroups quand le scope les délègue (sinon élagués avec warning).
+`auto` choisit le palier le plus haut réellement disponible ; `doctor` affiche
+le palier actif, la matrice des capacités et les avertissements. Un backend
+explicite indisponible échoue explicitement (pas de repli silencieux).
+Détails : [docs/tiers.md](docs/tiers.md).
 
 ## Compatibilité vérifiée
 
