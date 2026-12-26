@@ -1,9 +1,9 @@
 # udocker 1.3.17 vs rudocker — mesures réelles
 
-Conditions de mesure : Redmi 12C, **Termux**, Android 14, **aarch64**,
-udocker 1.3.17 (Python 3.14) contre rudocker 0.1.0 (Rust, binaire statique
-musl), même téléphone, même dépôt de conteneurs, 3 exécutions, meilleure
-valeur retenue.
+Conditions de mesure : téléphone Android (Termux, **aarch64**), udocker
+1.3.17 (Python 3.14) contre rudocker 0.1.0 (Rust, binaire statique musl),
+même appareil, même dépôt de conteneurs, 3 exécutions, meilleure valeur
+retenue.
 
 ## 1. Lancement du lanceur (CLI)
 
@@ -11,8 +11,8 @@ valeur retenue.
 |---|---|---|
 | `rudocker ps` | **41 ms** | **13,2 Mo** |
 | `udocker-1.3.17 ps` | 371 ms | 22,3 Mo |
-| `rudocker run earnfm-client /bin/echo x` | **46 ms** | **13,2 Mo** |
-| `udocker-1.3.17 run earnfm-client /bin/echo x` | 445 ms | 22,4 Mo |
+| `rudocker run demo /bin/echo x` | **46 ms** | **13,2 Mo** |
+| `udocker-1.3.17 run demo /bin/echo x` | 445 ms | 22,4 Mo |
 
 - **9 à 10× plus rapide** sur les opérations CLI : l'interpréteur Python
   (import de `pycurl`, `argparse`, scan du dépôt) domine le temps de

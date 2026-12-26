@@ -26,15 +26,15 @@ Structure versionnée sans valeurs : `docs/examples/services.example.yaml`.
 
 ```yaml
 services:
-  honeygain:
-    clone_from: honeygain        # instance isolée (rootfs copié)
-    command: ["./honeygain", "-tou-accept"]
+  worker:
+    clone_from: worker           # instance isolée (rootfs copié)
+    command: ["./worker", "--accept"]
     environment:
       - "HOME=/app"
-    volumes: ["/data/hg:/data"]
+    volumes: ["/data/worker:/data"]
     workdir: /app
     user: "appuser"              # vide = uid de l'hôte
-    log: "~/honeygain.log"
+    log: "~/worker.log"
     backend: "proot"
     autostart: true
     restart: "unless-stopped"
@@ -155,17 +155,17 @@ et le script `~/.termux/boot/rudocker-services` lance `crond -i` au boot.
 ## Détection d'un service « vivant mais dégradé »
 
 Le watchdog détecte un **processus mort**. Mais un client peut rester vivant
-et ne plus faire son travail : c'est ce qu'a fait EarnApp sur le téléphone.
-Le client fuyait ses descripteurs (sockets jamais fermées) : le processus
-restait en vie, le watchdog ne voyait rien, et le tableau de bord EarnApp
-annonçait un nœud hors ligne pendant ~29 heures.
+et ne plus faire son travail : un client réseau peut fuir ses descripteurs
+(sockets jamais fermées) ; le processus reste en vie, le watchdog ne voit
+rien, et le tableau de bord du service annonce un nœud hors ligne pendant
+plusieurs heures.
 
 Le champ `max_fds` (par service) donne au watchdog un second signal :
 
 ```yaml
 services:
-  earnapp:
-    container: "earnapp"
+  client:
+    container: "client"
     max_fds: 96           # 0 ou absent = pas de limite
 ```
 
@@ -181,22 +181,22 @@ services:
   relancé, même s'il dépasse le seuil.
 
 La confirmation sur deux passes existe parce qu'un client légitime ouvre des
-sockets en rafale : EarnApp mesuré au repos tient 4 à 7 sockets (31 à 35
+sockets en rafale : le client mesuré au repos tient 4 à 7 sockets (31 à 35
 descripteurs) et monte à 27 sockets (54 descripteurs) pendant moins d'une
 minute quand il sert du trafic. Un pic isolé ne doit donc pas tuer un
 processus sain ; une fuite, elle, ne redescend pas.
 
 Le seuil est **par service** et non global : un serveur web légitime peut
-ouvrir beaucoup de descripteurs (Nextcloud avec ses processus Apache), alors
-qu'un client Node.js en ouvre quelques dizaines en bon état. Mesures de
-référence sur le téléphone : 15 à 123 descripteurs pour les services sains,
-**31 à 35 pour EarnApp en bonne santé** (pic mesuré en service : 54), 258 à
-292 au moment où le watchdog le reprenait, 11 228 après 29 h de fuite.
+ouvrir beaucoup de descripteurs (processus Apache nombreux), alors qu'un
+client Node.js en ouvre quelques dizaines en bon état. Mesures de
+référence : 15 à 123 descripteurs pour des services sains, **31 à 35 pour
+le client en bonne santé** (pic mesuré en service : 54), 258 à 292 au
+moment où le watchdog le reprenait, 11 228 après une longue fuite.
 
 **Le seuil doit être proche de la mesure saine, pas arbitrairement haut.**
-Avec `max_fds: 256`, EarnApp restait dégradé pendant ~2 h 30 avant d'être
-redémarré : le tableau de bord ne comptait qu'environ 10 h de connexion par
-jour. La fuite ajoute 2 à 8 descripteurs par minute une fois la connexion
+Avec `max_fds: 256`, le client restait dégradé pendant ~2 h 30 avant d'être
+redémarré : le tableau de bord ne comptait qu'une fraction de la journée en
+ligne. La fuite ajoute 2 à 8 descripteurs par minute une fois la connexion
 perdue : avec `max_fds: 96`, la reprise tombe une dizaine de minutes après la
 perte, contre plus de 20 minutes avec 128. Le seuil doit rester **au-dessus
 des pics de service** (54 mesurés) : un seuil à 48 redémarrait le client au
@@ -210,9 +210,10 @@ rudocker service ls --json | jq '.[] | {name, fds, max_fds}'
 ## Rafraîchissement périodique (`restart_after`)
 
 La détection ci-dessus ne voit qu'un symptôme : la fuite de descripteurs.
-Un client peut aussi perdre sa connexion **sans** fuir — EarnApp, par
-exemple, ne se reconnecte jamais seul après une coupure silencieuse, même
-avec un nombre de descripteurs normal. Aucun seuil ne peut détecter ce cas.
+Un client peut aussi perdre sa connexion **sans** fuir — un client réseau,
+par exemple, peut ne jamais se reconnecter seul après une coupure
+silencieuse, même avec un nombre de descripteurs normal. Aucun seuil ne
+peut détecter ce cas.
 
 `restart_after` (en secondes) borne la durée de vie d'une session : à
 l'échéance, le watchdog arrête et redémarre le service **même s'il paraît
@@ -221,8 +222,8 @@ détection.
 
 ```yaml
 services:
-  earnapp:
-    container: "earnapp"
+  client:
+    container: "client"
     max_fds: 96
     restart_after: 3600   # 0 ou absent = jamais rafraîchi
 ```
@@ -235,28 +236,27 @@ services:
 - le log distingue les deux causes :
 
 ```
-2026-12-13T01:05:01Z earnapp : restarted (rafraîchissement : durée de vie maximale atteinte, échecs consécutifs : 0)
-2026-12-13T03:41:12Z earnapp : restarted (dégradé : 98 descripteurs ouverts, échecs consécutifs : 1)
+2026-12-13T01:05:01Z client : restarted (rafraîchissement : durée de vie maximale atteinte, échecs consécutifs : 0)
+2026-12-13T03:41:12Z client : restarted (dégradé : 98 descripteurs ouverts, échecs consécutifs : 1)
 ```
 
-Coût mesuré sur le téléphone : ~5 s entre l'arrêt et la réécriture de
-`oldcid` (nouvelle session). Sur 24 h, un `restart_after: 3600` ajoute au
-plus 24 redémarrages, soit ~2 min de coupure cumulée. Le rafraîchissement ne
-compte pas comme un échec : le backoff n'est pas durci (log `échecs
-consécutifs : 0`).
+Coût mesuré : ~5 s entre l'arrêt et la réécriture de la session du client.
+Sur 24 h, un `restart_after: 3600` ajoute au plus 24 redémarrages, soit ~2 min
+de coupure cumulée. Le rafraîchissement ne compte pas comme un échec : le
+backoff n'est pas durci (log `échecs consécutifs : 0`).
 
-Le log du watchdog est horodaté (UTC) depuis le 13/12, ce qui permet de
-corréler un redémarrage avec `~/earnapp/etc/oldcid` et le tableau de bord :
+Le log du watchdog est horodaté (UTC), ce qui permet de corréler un
+redémarrage avec les journaux applicatifs du service :
 
 ```
-2026-12-12T23:04:44Z earnapp : restarted (dégradé : 68 descripteurs ouverts, échecs consécutifs : 1)
+2026-12-12T23:04:44Z client : restarted (dégradé : 68 descripteurs ouverts, échecs consécutifs : 1)
 ```
 
 ## Rotation des logs
 
 Un service bavard remplit vite le disque : sur un téléphone Android, le
-stockage est partagé avec les autres applications. Le client `earnfm` avait
-ainsi produit **244 Mio de log en 11 jours** avant d'être supprimé.
+stockage est partagé avec les autres applications. Un client avait ainsi
+produit **244 Mio de log en 11 jours** avant d'être retiré.
 
 Le superviseur borne donc la taille des logs :
 

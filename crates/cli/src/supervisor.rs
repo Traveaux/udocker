@@ -85,7 +85,7 @@ pub struct ServiceSpec {
     ///
     /// Redémarre le service à l'échéance même s'il paraît sain. Filet de
     /// sécurité pour un client qui perd sa connexion sans fuir de
-    /// descripteurs (EarnApp ne se reconnecte jamais seul). 0 = jamais.
+    /// descripteurs (un client peut ne jamais se reconnecter seul). 0 = jamais.
     pub restart_after: Option<u64>,
     /// Backend (`proot` par défaut).
     pub backend: Option<String>,
@@ -621,8 +621,9 @@ const WD_STABLE_AFTER: i64 = 120;
 /// Passes consécutives au-dessus de `max_fds` avant de conclure à une fuite.
 ///
 /// Une rafale de trafic ouvre légitimement plusieurs sockets pendant quelques
-/// secondes (mesuré : 14 sockets ≈ 41 descripteurs pour EarnApp, contre 4 à 7
-/// au repos). Exiger deux passes sépare ce pic transitoire d'une fuite qui,
+/// secondes (mesuré : 14 sockets ≈ 41 descripteurs pour un client actif,
+/// contre 4 à 7 au repos). Exiger deux passes sépare ce pic transitoire d'une
+/// fuite qui,
 /// elle, ne redescend jamais.
 const WD_DEGRADED_PASSES: u32 = 2;
 
@@ -812,8 +813,8 @@ async fn watchdog_pass(root: &Path, base: u64, max: u64) -> Result<Vec<serde_jso
         };
         let health = service_health(&live, fds, svc.max_fds.unwrap_or(0));
         // Rafraîchissement périodique : même sain, un service peut avoir
-        // perdu sa connexion sans fuir de descripteurs (EarnApp ne se
-        // reconnecte jamais seul). `restart_after` borne la durée de vie
+        // perdu sa connexion sans fuir de descripteurs (un client peut ne
+        // jamais se reconnecter seul). `restart_after` borne la durée de vie
         // d'une session ; c'est le seul filet pour ce cas silencieux.
         let due = restart_due(&view.cont.started_at, svc.restart_after, now);
         if health == ServiceHealth::Healthy {
@@ -912,7 +913,7 @@ async fn watchdog_pass(root: &Path, base: u64, max: u64) -> Result<Vec<serde_jso
 /// `--once` fait une seule passe (utile depuis cron) ; sans option, la
 /// commande boucle avec `--interval`. Le backoff est exponentiel et borné :
 /// un service qui crash-loope n'est pas relancé plus souvent qu'un service
-/// stable, ce qui évite de marteler un serveur distant (le cas EarnApp).
+/// stable, ce qui évite de marteler un serveur distant.
 pub(crate) async fn cmd_service_watchdog(
     root: &Path,
     once: bool,
@@ -1317,36 +1318,36 @@ mod tests {
     fn parse_service_yaml() {
         let yaml = r#"
 services:
-  honeygain:
-    clone_from: honeygain
-    command: ["./honeygain", "-tou-accept"]
+  worker:
+    clone_from: worker
+    command: ["./worker", "--accept"]
     environment:
       HOME: /app
       TERM: xterm-256color
-    volumes: ["/data/data/com.termux/files/home/.hg:/data"]
+    volumes: ["/var/lib/worker:/data"]
     workdir: /app
     autostart: true
     restart: unless-stopped
-  tm:
-    container: tm
-    command: ["/usr/local/bin/cli", "start", "accept"]
+  agent:
+    container: agent
+    command: ["/usr/local/bin/agent", "start"]
     environment:
       - HOME=/
-    log: ~/traffmonetizer.log
+    log: ~/agent.log
 "#;
         let file: ServiceFile = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(file.services.len(), 2);
-        let hg = &file.services["honeygain"];
-        assert_eq!(hg.clone_from.as_deref(), Some("honeygain"));
-        assert_eq!(hg.command.len(), 2);
-        assert!(hg.autostart);
-        let env = hg.environment.to_vec();
+        let worker = &file.services["worker"];
+        assert_eq!(worker.clone_from.as_deref(), Some("worker"));
+        assert_eq!(worker.command.len(), 2);
+        assert!(worker.autostart);
+        let env = worker.environment.to_vec();
         assert!(env.contains(&"HOME=/app".to_string()));
-        assert_eq!(hg.volumes.len(), 1);
-        let tm = &file.services["tm"];
-        assert_eq!(tm.environment.to_vec(), vec!["HOME=/".to_string()]);
-        assert_eq!(tm.log.as_deref(), Some("~/traffmonetizer.log"));
-        assert!(!tm.autostart);
+        assert_eq!(worker.volumes.len(), 1);
+        let agent = &file.services["agent"];
+        assert_eq!(agent.environment.to_vec(), vec!["HOME=/".to_string()]);
+        assert_eq!(agent.log.as_deref(), Some("~/agent.log"));
+        assert!(!agent.autostart);
     }
 
     #[test]
@@ -1533,7 +1534,7 @@ services:
         std::fs::create_dir_all(&root).unwrap();
         let mut state = WatchdogState::default();
         state.services.insert(
-            "earnapp".to_string(),
+            "worker".to_string(),
             WatchdogEntry {
                 failures: 3,
                 last_attempt: 1_766_937_600,
@@ -1542,16 +1543,16 @@ services:
         );
         save_watchdog_state(&root, &state).unwrap();
         let loaded = load_watchdog_state(&root);
-        assert_eq!(loaded.services["earnapp"].failures, 3);
-        assert_eq!(loaded.services["earnapp"].last_attempt, 1_766_937_600);
-        assert_eq!(loaded.services["earnapp"].degraded, 1);
+        assert_eq!(loaded.services["worker"].failures, 3);
+        assert_eq!(loaded.services["worker"].last_attempt, 1_766_937_600);
+        assert_eq!(loaded.services["worker"].degraded, 1);
         // Un état écrit par une version sans `degraded` reste lisible.
         std::fs::write(
             watchdog_state_path(&root),
-            br#"{"services":{"earnapp":{"failures":2,"last_attempt":1}}}"#,
+            br#"{"services":{"worker":{"failures":2,"last_attempt":1}}}"#,
         )
         .unwrap();
-        assert_eq!(load_watchdog_state(&root).services["earnapp"].degraded, 0);
+        assert_eq!(load_watchdog_state(&root).services["worker"].degraded, 0);
         // Un fichier corrompu ne doit pas empêcher le watchdog de tourner.
         std::fs::write(watchdog_state_path(&root), b"{pas du json").unwrap();
         assert!(load_watchdog_state(&root).services.is_empty());

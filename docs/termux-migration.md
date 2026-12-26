@@ -1,8 +1,8 @@
 # Migration udocker 1.3.17 → rudocker (Termux / Android)
 
-Retour d'expérience complet : ce qui a été fait sur un Redmi 12C
-(Termux, aarch64, Android 14), dans quel ordre, les pièges rencontrés et
-le nettoyage final.
+Retour d'expérience complet : ce qui a été fait sur un téléphone Android
+(Termux, aarch64), dans quel ordre, les pièges rencontrés et le nettoyage
+final.
 
 ## 1. Principes
 
@@ -79,8 +79,9 @@ Termux, `/etc/resolv.conf` ailleurs).
 
 ### Piège : images d'une autre architecture
 
-L'image `traffmonetizer/cli_v2` est **amd64** alors que le téléphone est
-aarch64. udocker lance alors `proot -q qemu-x86_64`.
+Une image publiée uniquement en **amd64** ne peut pas s'exécuter
+directement sur un téléphone aarch64. udocker lance alors
+`proot -q qemu-x86_64`.
 
 rudocker détecte l'architecture du binaire invité (en-tête ELF, `e_machine`),
 résout les liens symboliques **dans le rootfs** et ajoute `-q qemu-<arch>`
@@ -137,10 +138,10 @@ Au lieu de `nohup` en dur, chaque service est déclaré dans
 | Symptôme | Cause | Solution |
 |---|---|---|
 | `execve("/usr/local/bin/pslauncher"): No such file or directory` | `LD_PRELOAD` Termux | nettoyer `LD_PRELOAD` du processus proot |
-| `Please choose a different device name. Device with this name is already active.` | session Honeygain encore active côté serveur | attendre ~4 min après l'arrêt de l'ancienne instance |
-| `PacketStream allows packeting from 1 client per IP address.` | session PacketStream encore active | transitoire : le client repart seul |
-| timeouts WebSocket vers `socket-prod.earn.fm` | réseau / filtrage opérateur | indépendant de la migration (présent avant) |
-| `Network is unreachable` (IPv6) sur repocket | pas de route IPv6 sur le réseau | le client bascule en IPv4 |
+| `Device with this name is already active` | session distante encore active côté serveur | attendre quelques minutes après l'arrêt de l'ancienne instance |
+| `1 client per IP address` | session distante encore active | transitoire : le client repart seul |
+| timeouts WebSocket | réseau / filtrage opérateur | indépendant de la migration (présent avant) |
+| `Network is unreachable` (IPv6) | pas de route IPv6 sur le réseau | le client bascule en IPv4 |
 
 ## 6. Vérifications
 
@@ -178,7 +179,7 @@ rm -rf $PREFIX/lib/python3.*/site-packages/udocker
 
 ⚠️ Avant de supprimer `~/.udocker`, vérifier que :
 
-- les 7 images sont bien dans `~/.rudocker` (`rudocker images`) ;
+- les images sont bien dans `~/.rudocker` (`rudocker images`) ;
 - les conteneurs migrés s'exécutent (`rudocker service ls` + logs) ;
 - la déclaration `~/.rudocker/services.yaml` contient tous les secrets
   nécessaires au redémarrage (elle est **hors du dépôt git**).
@@ -200,12 +201,7 @@ Après bascule, l'environnement contenait beaucoup de fatrans :
 | `~/.udocker` + sauvegarde de migration | 1,3 Go | supprimés |
 | `python` (25 Mo) | 25 Mo | **conservé** : `glib` en dépend, `glib` est requis par `qemu-system` |
 | `libllvm` (166 Mo) | 166 Mo | **conservé** : `mesa` en dépend, `mesa` est requis par `qemu-system` |
-| `qemu-common` + `qemu-system-aarch64` + mesa/gst/… | ~460 Mo | **conservés** : la VM Debian de l'utilisateur (`~/vm/launcher.sh`) en dépendait |
-
-> **Note (2026-11-03)** : la VM a été supprimée après migration d'EarnApp
-> vers un conteneur `rudocker`. Les paquets QEMU/mesa listés ci-dessus ne
-> sont plus nécessaires et peuvent être désinstallés (~460 Mo) ; ils ne
-> l'ont pas été lors de ce nettoyage.
+| `qemu-common` + `qemu-system-aarch64` + mesa/gst/… | ~460 Mo | **conservés** : dépendances d'un usage QEMU (VM Debian) sur l'hôte |
 
 Vérification des dépendances avant suppression (Termux) :
 
@@ -236,7 +232,7 @@ Chaque conteneur retient sa **provenance** (`ContainerSpec.source` :
 ```bash
 rudocker prune --containers     # supprime le rootfs des conteneurs arrêtés
 rudocker ps                     # statut « absent » pour ceux-là
-rudocker restore antgain-node   # reconstruit le rootfs (image ou clone)
+rudocker restore mon-service   # reconstruit le rootfs (image ou clone)
 ```
 
 La reconstruction est **locale** (blobs `layers/`, jamais de réseau) et
@@ -244,7 +240,7 @@ automatique : `rudocker run <conteneur>` et `rudocker service start <nom>`
 restaurent le rootfs s'il manque, au lieu d'échouer. Seuls les conteneurs
 **arrêtés** sont purgés (un conteneur en cours d'exécution garde son rootfs).
 
-Mesuré : 118 Mo libérés pour `antgain-node`, restauration en ~4 s.
+Mesuré : 118 Mo libérés pour `mon-service`, restauration en ~4 s.
 
 ⚠️ Le rootfs restauré vient de l'**image** : les modifications locales du
 conteneur (fichiers d'état, identifiants) ne sont pas conservées. Pour une

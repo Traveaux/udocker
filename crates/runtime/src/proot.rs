@@ -241,7 +241,7 @@ pub fn build_argv(
             argv.push(release);
         }
     }
-    // Image d'une autre architecture (ex. traffmonetizer amd64 sur Termux
+    // Image d'une autre architecture (ex. une image amd64 sur Termux
     // arm64) : proot doit passer par qemu-user, comme udocker.
     if let Some(qemu) = qemu_for_guest(rootfs, cmd.first().map(String::as_str)) {
         argv.push("-q".to_string());

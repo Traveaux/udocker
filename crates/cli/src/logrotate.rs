@@ -1,8 +1,8 @@
 //! Rotation des logs de service : borne la taille des logs sur un appareil
 //! à stockage partagé (téléphone).
 //!
-//! Sans rotation, un service bavard remplit le disque : le client `earnfm`
-//! avait produit 244 Mio de log en 11 jours avant d'être supprimé. Sur un
+//! Sans rotation, un service bavard remplit le disque : un client avait
+//! produit 244 Mio de log en 11 jours avant d'être retiré. Sur un
 //! téléphone Android, le stockage est partagé avec les autres applications,
 //! donc la place n'est pas extensible.
 //!
